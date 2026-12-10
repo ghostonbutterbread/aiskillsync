@@ -178,7 +178,8 @@ them with symlinks to selected repo skills. Before moving anything it writes
 `receipt.json` in that backup root: per entry the destination, skill, former
 path, backup path, kind (directory, file, or symlink and its target), a sha256
 tree digest, the replacing source bridge and its digest, and whether the old
-copy was identical to that source. Prefer pairing it with
+copy was identical to that source. Paths the digest cannot read are listed as
+`unreadable` rather than blocking the adoption. Prefer pairing it with
 `--skill <name>` or a denylist so migrations stay focused.
 
 `--overwrite` is the stronger clean-start mode. It includes destination

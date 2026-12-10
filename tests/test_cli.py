@@ -2993,6 +2993,45 @@ sync:
             (second / "link").symlink_to("other.md")
             self.assertNotEqual(tree_digest(first), tree_digest(second))
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 files")
+    def test_sync_adopt_records_unreadable_file_instead_of_aborting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            bridge = base / "bridge"
+            codex = base / "codex"
+            codex.mkdir()
+            self.write_skill(bridge / "skills", "legacy", "repo-owned")
+            old = codex / "legacy"
+            old.mkdir()
+            (old / "SKILL.md").write_text("legacy-copy", encoding="utf-8")
+            secret = old / "locked.md"
+            secret.write_text("no read", encoding="utf-8")
+            secret.chmod(0)
+            config = base / "config.yaml"
+            self.write_phase3_config(config, [("local", bridge)], {"codex": codex})
+
+            try:
+                result = self.run_cli("--config", str(config), "sync", "codex", "--repo", "local",
+                                      "--skill", "legacy", "--adopt", env={"HOME": str(home)})
+                receipts = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/receipt.json"))
+                receipt = json.loads(receipts[0].read_text(encoding="utf-8")) if receipts else {}
+                moved = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/codex/legacy/locked.md"))
+                linked = (codex / "legacy").is_symlink()
+            finally:
+                for path in (*home.rglob("locked.md"), secret):
+                    if path.exists():
+                        path.chmod(0o600)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(linked)
+        self.assertEqual(len(moved), 1)
+        [entry] = receipt["entries"]
+        self.assertEqual(entry["unreadable"], ["locked.md"])
+        self.assertEqual(entry["kind"], "directory")
+        self.assertFalse(entry["identical_to_source"])
+
     def test_sync_overwrite_alias_backs_up_existing_directory_and_links(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

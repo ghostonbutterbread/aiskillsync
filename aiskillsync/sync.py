@@ -1062,28 +1062,45 @@ def make_backup_root() -> Path:
 ADOPTION_RECEIPT_NAME = "receipt.json"
 
 
-def tree_digest(path: Path) -> str:
+def tree_digest(path: Path, unreadable: list[str] | None = None) -> str:
     """sha256 over a tree's relative names, entry kinds, and file bytes.
 
     Symlinks are recorded by their link text and never followed, so a copy
-    and its source digest equally only when their contents match.
+    and its source digest equally only when their contents match. A file or
+    directory that cannot be read is hashed as a marker and its relative path
+    ("." for the root) appended to ``unreadable`` instead of raising: a backup
+    can still move it, so the digest must not block the adoption.
     """
 
     digest = hashlib.sha256()
+
+    def mark_unreadable(name: bytes, relative: str) -> None:
+        digest.update(b"U " + name + b"\n")
+        if unreadable is not None:
+            unreadable.append(relative or ".")
 
     def add(entry: Path, relative: str) -> None:
         name = relative.encode("utf-8", "surrogateescape")
         if entry.is_symlink():
             digest.update(b"L " + name + b" " + os.fsencode(os.readlink(entry)) + b"\n")
         elif entry.is_dir():
+            try:
+                children = sorted(entry.iterdir(), key=lambda item: item.name)
+            except OSError:
+                mark_unreadable(name, relative)
+                return
             digest.update(b"D " + name + b"\n")
-            for child in sorted(entry.iterdir(), key=lambda item: item.name):
+            for child in children:
                 add(child, f"{relative}/{child.name}" if relative else child.name)
         elif entry.is_file():
             file_digest = hashlib.sha256()
-            with entry.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(1 << 20), b""):
-                    file_digest.update(chunk)
+            try:
+                with entry.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1 << 20), b""):
+                        file_digest.update(chunk)
+            except OSError:
+                mark_unreadable(name, relative)
+                return
             digest.update(b"F " + name + b" " + file_digest.hexdigest().encode() + b"\n")
         else:
             # Sockets and FIFOs: record presence only; reading could block.
@@ -1095,7 +1112,8 @@ def tree_digest(path: Path) -> str:
 
 def _adoption_receipt_entry(plan: SyncPlan, action: SyncAction) -> dict[str, Any]:
     former = action.status.path
-    source_digest = tree_digest(action.skill.path)
+    source_unreadable: list[str] = []
+    source_digest = tree_digest(action.skill.path, source_unreadable)
     entry: dict[str, Any] = {
         "destination": action.destination,
         "skill": action.skill.name,
@@ -1107,14 +1125,20 @@ def _adoption_receipt_entry(plan: SyncPlan, action: SyncAction) -> dict[str, Any
         "profile": action.profile_name,
     }
     if former.is_symlink():
-        entry.update(kind="symlink", symlink_target=os.readlink(former), sha256=None, identical_to_source=False)
+        entry.update(kind="symlink", symlink_target=os.readlink(former), sha256=None,
+                     unreadable=[], identical_to_source=False)
     else:
-        former_digest = tree_digest(former)
+        unreadable: list[str] = []
+        former_digest = tree_digest(former, unreadable)
         entry.update(
             kind="directory" if former.is_dir() else "file",
             symlink_target=None,
             sha256=former_digest,
-            identical_to_source=former.is_dir() and former_digest == source_digest,
+            # Paths the digest could not read; the copy is still backed up whole.
+            unreadable=unreadable,
+            # Identity is only claimed when both sides were read in full.
+            identical_to_source=(former.is_dir() and former_digest == source_digest
+                                 and not unreadable and not source_unreadable),
         )
     return entry
 
