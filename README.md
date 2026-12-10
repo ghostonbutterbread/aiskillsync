@@ -241,7 +241,9 @@ Serialization rejects values or keys that cannot round-trip without changes.
 
 When `sync.default_destinations` is omitted, it defaults to whichever of
 `codex` and `claude` are configured in `ai_skill_paths` (possibly none), so a
-profile-only config with other destination names passes `doctor`.
+profile-only config with other destination names passes `doctor`. Without
+`profile_sets`, an empty default makes `doctor` warn that a bare `sync` needs a
+named destination or `--dest`.
 
 When `--config` is omitted and the default config file is missing, `config`,
 `list`, `doctor`, and `sync` create the parent directories and write this

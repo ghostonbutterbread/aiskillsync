@@ -1494,6 +1494,27 @@ profile_sets:
             )
             self.assertEqual(load_config(config).sync.default_destinations, ("codex", "claude"))
 
+    def test_doctor_warns_when_bare_sync_has_no_default_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bridge = base / "bridge"
+            dest = base / "isolated"
+            self.write_skill(bridge / "skills", "alpha")
+            dest.mkdir()
+            config = base / "config.yaml"
+            config.write_text(
+                f"bridges:\n  - name: local\n    path: {bridge}\n\nai_skill_paths:\n  isolated: {dest}\n",
+                encoding="utf-8",
+            )
+
+            doctor = self.run_cli("--config", str(config), "doctor")
+            bare_sync = self.run_cli("--config", str(config), "sync", "--dry-run")
+
+        self.assertEqual(doctor.returncode, 0, doctor.stdout)
+        self.assertIn("WARN sync.default_destinations is empty: a bare `sync`", doctor.stdout)
+        self.assertNotIn("OK sync.default_destinations configured", doctor.stdout)
+        self.assertIn("no destinations selected", bare_sync.stdout)
+
     def test_doctor_explains_explicit_unknown_default_destinations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

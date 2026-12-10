@@ -2294,6 +2294,15 @@ def _print_destination_checks(
             " 'default_destinations: []')",
             file=stdout,
         )
+    elif not config.sync.default_destinations and not config.profile_sets:
+        # Profile sets reject a bare sync anyway; without them it would fail
+        # with "no destinations selected".
+        print(
+            "WARN sync.default_destinations is empty: a bare `sync` or `sync all` selects no "
+            "destination; name one (`sync <destination>`), pass --dest, or configure "
+            "default_destinations",
+            file=stdout,
+        )
     else:
         print("OK sync.default_destinations configured", file=stdout)
 
