@@ -7,6 +7,7 @@ import os
 import subprocess
 import shutil
 import json
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -482,6 +483,19 @@ def build_sync_plan(
     )
 
 
+def _replace_symlink(path: Path, target: Path) -> None:
+    """Repoint a symlink atomically: build a sibling link, then rename it over.
+
+    The entry never disappears, so a reader sees the old target or the new one.
+    """
+    temporary = Path(tempfile.mktemp(prefix=f".{path.name}.", dir=path.parent))
+    try:
+        temporary.symlink_to(target, target_is_directory=True)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _managed_link_root(path: Path, roots: tuple[Path, ...]) -> Path | None:
     if not path.is_symlink():
         return None
@@ -734,8 +748,7 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
         action.status.path.unlink()
         pruned.append(f"{action.destination}:{action.skill.name}")
     for action in plan.repoints:
-        action.status.path.unlink()
-        action.status.path.symlink_to(action.skill.path, target_is_directory=True)
+        _replace_symlink(action.status.path, action.skill.path)
         created.append(f"{action.destination}:{action.skill.name}")
     for action in plan.links:
         action.destination_root.mkdir(parents=True, exist_ok=True)
