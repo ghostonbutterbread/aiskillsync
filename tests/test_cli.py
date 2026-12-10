@@ -1517,6 +1517,59 @@ sync:
         self.assertIn("FAIL sync.default_destinations configured: codex", result.stdout)
         self.assertIn("default_destinations: []", result.stdout)
 
+    def test_doctor_reports_dirty_behind_ahead_and_detached_sources(self) -> None:
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-c", "user.email=t@example.test", "-c", "user.name=T", *args],
+                check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            origin = base / "origin"
+            self.write_skill(origin / "skills", "alpha")
+            git("init", "-q", "-b", "main", str(origin))
+            git("-C", str(origin), "add", ".")
+            git("-C", str(origin), "commit", "-qm", "one")
+            for name in ("clean", "dirty", "behind", "ahead", "detached"):
+                git("clone", "-q", str(origin), str(base / name))
+            (base / "dirty" / "skills" / "alpha" / "SKILL.md").write_text("edited", encoding="utf-8")
+            (origin / "skills" / "alpha" / "SKILL.md").write_text("upstream", encoding="utf-8")
+            git("-C", str(origin), "commit", "-qam", "two")
+            git("-C", str(base / "behind"), "fetch", "-q")
+            git("-C", str(base / "ahead"), "commit", "-q", "--allow-empty", "-m", "local")
+            git("-C", str(base / "detached"), "checkout", "-q", "--detach")
+            dest = base / "dest"
+            dest.mkdir()
+            config = base / "config.yaml"
+            bridges = "".join(
+                f"  - name: {name}\n    path: {base / name}\n    enabled: {'true' if name == 'clean' else 'false'}\n"
+                for name in ("clean", "dirty", "behind", "ahead", "detached")
+            )
+            config.write_text(f"bridges:\n{bridges}\nai_skill_paths:\n  codex: {dest}\n", encoding="utf-8")
+            clean = self.run_cli("--config", str(config), "doctor")
+            outputs = {}
+            for name in ("dirty", "behind", "ahead", "detached"):
+                config.write_text(
+                    f"bridges:\n  - name: {name}\n    path: {base / name}\n\nai_skill_paths:\n  codex: {dest}\n",
+                    encoding="utf-8",
+                )
+                outputs[name] = self.run_cli("--config", str(config), "doctor")
+
+        self.assertEqual(clean.returncode, 0, clean.stdout)
+        self.assertIn("OK repo clean: git checkout clean on main (level with origin/main", clean.stdout)
+        self.assertNotIn("WARN", clean.stdout)
+        expected = {
+            "dirty": "WARN repo dirty: 1 uncommitted path(s)",
+            "behind": "WARN repo behind: 1 commit(s) behind origin/main as of the last fetch",
+            "ahead": "WARN repo ahead: 1 unpushed commit(s) ahead of origin/main",
+            "detached": "WARN repo detached: detached HEAD",
+        }
+        for name, line in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(outputs[name].returncode, 0, outputs[name].stdout)
+                self.assertIn(line, outputs[name].stdout)
+
     def test_sync_selects_bridge_by_name_and_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

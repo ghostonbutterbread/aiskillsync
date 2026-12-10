@@ -52,6 +52,7 @@ from .sync import (
     apply_prune_actions,
     apply_sync_plan,
     build_sync_plan,
+    git_checkout_state,
     make_backup_root,
     materialize_repositories_for_sync,
     missing_include_error,
@@ -538,6 +539,7 @@ def cmd_doctor(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     _print_bridge_name_checks(report.duplicate_bridge_names, stdout)
     _print_destination_checks(config, report.missing_default_destinations, stdout)
     _print_bridge_checks(report.bridge_discoveries, stdout)
+    _print_bridge_git_state(report.bridge_discoveries, stdout)
     _print_skill_conflicts(report.duplicate_skill_names, stdout)
     if config.profile_sets:
         for error in report.profile_selector_errors:
@@ -2357,6 +2359,42 @@ def _print_bridge_checks(discoveries: tuple[BridgeDiscovery, ...], stdout: TextI
             print(f"FAIL {prefix} skill dir missing SKILL.md: {missing}", file=stdout)
         if discovery.exists and not discovery.missing_skill_md:
             print(f"OK {prefix} discovered skill dirs have SKILL.md", file=stdout)
+
+
+def _print_bridge_git_state(discoveries: tuple[BridgeDiscovery, ...], stdout: TextIO) -> None:
+    """WARN when an enabled source checkout would project unreviewed or stale skills."""
+
+    for discovery in discoveries:
+        bridge = discovery.bridge
+        if not bridge.enabled or not discovery.root_is_dir:
+            continue
+        state = git_checkout_state(bridge.path)
+        if state is None:
+            continue
+        prefix = f"repo {bridge.name}:"
+        problems = False
+        if state.branch is None:
+            problems = True
+            print(f"WARN {prefix} detached HEAD; pulls cannot fast-forward it", file=stdout)
+        if state.dirty_paths:
+            problems = True
+            print(
+                f"WARN {prefix} {state.dirty_paths} uncommitted path(s); projected skills may "
+                "include unreviewed edits and pull --ff-only may fail",
+                file=stdout,
+            )
+        if state.behind:
+            problems = True
+            print(
+                f"WARN {prefix} {state.behind} commit(s) behind {state.upstream} as of the last fetch",
+                file=stdout,
+            )
+        if state.ahead:
+            problems = True
+            print(f"WARN {prefix} {state.ahead} unpushed commit(s) ahead of {state.upstream}", file=stdout)
+        if not problems:
+            tracking = f"level with {state.upstream} as of the last fetch" if state.upstream else "no upstream"
+            print(f"OK {prefix} git checkout clean on {state.branch} ({tracking})", file=stdout)
 
 
 def _print_skill_conflicts(

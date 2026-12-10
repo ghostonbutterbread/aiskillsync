@@ -1356,6 +1356,53 @@ def _git_revision(path: Path) -> str | None:
     return revision or None
 
 
+@dataclass(frozen=True)
+class GitCheckoutState:
+    branch: str | None
+    dirty_paths: int
+    upstream: str | None = None
+    ahead: int = 0
+    behind: int = 0
+
+
+def _git_output(path: Path, *args: str) -> str | None:
+    try:
+        result = subprocess.run(
+            # Read-only: never take the index lock in a checkout others may use.
+            ["git", "--no-optional-locks", "-C", str(path), *args],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError:
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def git_checkout_state(path: Path) -> GitCheckoutState | None:
+    """Local-only git state of a source checkout; never fetches.
+
+    Ahead/behind compare against the upstream tracking ref as of the last
+    fetch. None when ``path`` is not a git checkout root.
+    """
+
+    if not _is_git_repo_root(path):
+        return None
+    status = _git_output(path, "status", "--porcelain")
+    branch = _git_output(path, "symbolic-ref", "--quiet", "--short", "HEAD")
+    upstream = _git_output(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    counts = _git_output(path, "rev-list", "--left-right", "--count", "HEAD...@{upstream}") if upstream else None
+    ahead, behind = (int(value) for value in counts.split()) if counts else (0, 0)
+    return GitCheckoutState(
+        branch=branch.strip() if branch else None,
+        dirty_paths=len(status.splitlines()) if status else 0,
+        upstream=upstream.strip() if upstream else None,
+        ahead=ahead,
+        behind=behind,
+    )
+
+
 def _is_git_repo_root(path: Path) -> bool:
     if not (path / ".git").exists():
         return False

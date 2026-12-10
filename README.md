@@ -260,6 +260,13 @@ regular directory/copy, unexpected symlink, or path conflict. Disabled repo
 checks are reported as `SKIP` unless a global check, such as duplicate repo
 names, still affects the exit status.
 
+For each enabled source that is a git checkout, `doctor` also reports its local
+git state without fetching: `WARN` for uncommitted paths (the projection serves
+them), a detached HEAD, or commits behind or ahead of the upstream tracking ref
+as of the last fetch, and `OK` when the checkout is clean and level. These
+warnings do not change the exit status; run `git fetch` first for a current
+behind count.
+
 ## Repo Management
 
 For an ordinary skill repository, add one bridge and sync it. It remains on its
