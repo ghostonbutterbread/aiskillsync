@@ -180,7 +180,9 @@ path, backup path, kind (directory, file, or symlink and its target), a sha256
 tree digest, the replacing source bridge and its digest, and whether the old
 copy was identical to that source. Paths the digest cannot read are listed as
 `unreadable` rather than blocking the adoption. Prefer pairing it with
-`--skill <name>` or a denylist so migrations stay focused.
+`--skill <name>` or a denylist so migrations stay focused. Backups made before
+0.1.67 stay where they were written, under `~/.cache/aiskillsync-migration/<timestamp>/`;
+nothing moves them.
 
 `--overwrite` is the stronger clean-start mode. It includes destination
 adoption behavior and, when `sync.pull_before_sync: true`, force-refreshes
