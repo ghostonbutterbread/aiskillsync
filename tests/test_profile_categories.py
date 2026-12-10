@@ -790,6 +790,68 @@ profile_sets:
                     base / "config.yaml",
                 )
 
+    def _doctor_for_sources(self, base: Path, sources: list[dict]) -> tuple[int, str]:
+        categorized = base / "general"
+        for category, name in (("security/web", "xss"), ("core", "safe-fetch")):
+            skill = categorized / "skills" / category / name
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(name, encoding="utf-8")
+        flat = base / "flat" / "skills" / "plain"
+        flat.mkdir(parents=True)
+        (flat / "SKILL.md").write_text("plain", encoding="utf-8")
+        config = config_from_mapping(
+            {
+                "bridges": [
+                    {"name": "general", "path": str(categorized), "skill_layout": "categorized"},
+                    {"name": "flat", "path": str(base / "flat")},
+                ],
+                "ai_skill_paths": {"codex": str(base / "codex")},
+                "sync": {"default_destinations": []},
+                "profile_sets": {"codex": {"destination": "codex", "sources": sources}},
+            },
+            base / "config.yaml",
+        )
+        config.path.write_text(config_to_text(config), encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            exit_code = main(["--config", str(config.path), "doctor"])
+        return exit_code, output.getvalue()
+
+    def test_doctor_accepts_selectors_that_match_discovered_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exit_code, output = self._doctor_for_sources(
+                Path(tmp),
+                [
+                    {"bridge": "general", "include_categories": ["security"], "exclude_categories": ["security/web"]},
+                    {"bridge": "flat", "include_skills": ["plain"]},
+                ],
+            )
+
+        self.assertEqual(exit_code, 0, output)
+        self.assertIn("OK profile_sets selectors match discovered categories and skills", output)
+
+    def test_doctor_fails_selectors_that_sync_would_reject(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exit_code, output = self._doctor_for_sources(
+                Path(tmp),
+                [
+                    {
+                        "bridge": "general",
+                        "include_categories": ["security", "missing"],
+                        "exclude_categories": ["gone"],
+                        "include_skills": ["absent"],
+                    },
+                    {"bridge": "flat", "include_categories": ["core"]},
+                ],
+            )
+
+        self.assertEqual(exit_code, 1, output)
+        self.assertIn("FAIL profile codex source general: unknown category 'missing'", output)
+        self.assertIn("FAIL profile codex source general: unknown category 'gone'", output)
+        self.assertIn("FAIL profile codex source general: selected skills not found: absent", output)
+        self.assertIn("FAIL profile codex source flat: categories can only be selected from a categorized bridge", output)
+        self.assertNotIn("'security'", output)
+
 
 if __name__ == "__main__":
     unittest.main()

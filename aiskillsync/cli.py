@@ -525,6 +525,11 @@ def cmd_doctor(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     _print_destination_checks(config, report.missing_default_destinations, stdout)
     _print_bridge_checks(report.bridge_discoveries, stdout)
     _print_skill_conflicts(report.duplicate_skill_names, stdout)
+    if config.profile_sets:
+        for error in report.profile_selector_errors:
+            print(f"FAIL {error}", file=stdout)
+        if not report.profile_selector_errors:
+            print("OK profile_sets selectors match discovered categories and skills", file=stdout)
     _print_destination_classification(config, report.bridge_discoveries, stdout)
     return 1 if report.has_errors else 0
 

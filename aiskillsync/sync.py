@@ -20,6 +20,7 @@ from .discovery import (
     BridgeDiscovery,
     DestinationStatus,
     Skill,
+    category_matches,
     classify_destination,
     discover_bridges,
     duplicate_skill_names,
@@ -314,10 +315,7 @@ def build_sync_plan(
             categories = ()
         available_categories = {skill.category for skill in discovery.skills}
         for category in (*categories, *excluded_categories):
-            if not any(
-                available == category or available.startswith(f"{category}/")
-                for available in available_categories
-            ):
+            if not any(category_matches(available, category) for available in available_categories):
                 errors.append(
                     f"unknown category {category!r} for categorized bridge {bridge.name}"
                 )

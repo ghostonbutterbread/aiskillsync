@@ -249,7 +249,9 @@ summary.
 enabled repo local paths exist or have a repo URL, enabled repo
 `skills_path` directories exist when the local path already exists, skill
 directories contain `SKILL.md`, enabled repos do not export duplicate skill
-names, and destination entries are classified as missing, already linked,
+names, `profile_sets` category and skill selectors match what each enabled
+source discovers (the same check `sync` applies), and destination entries are
+classified as missing, already linked,
 regular directory/copy, unexpected symlink, or path conflict. Disabled repo
 checks are reported as `SKIP` unless a global check, such as duplicate repo
 names, still affects the exit status.
