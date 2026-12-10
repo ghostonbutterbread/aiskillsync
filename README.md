@@ -169,8 +169,12 @@ under that bridge's `skills_path` to report changed skills; it does not walk and
 hash every skill file.
 
 `--adopt` is migration mode, not normal sync. It backs up same-name destination
-entries under `~/.cache/aiskillsync-migration/<timestamp>/...` and replaces
-them with symlinks to selected repo skills. Prefer pairing it with
+entries under `~/.local/state/aiskillsync/backups/<timestamp>/...` and replaces
+them with symlinks to selected repo skills. Before moving anything it writes
+`receipt.json` in that backup root: per entry the destination, skill, former
+path, backup path, kind (directory, file, or symlink and its target), a sha256
+tree digest, the replacing source bridge and its digest, and whether the old
+copy was identical to that source. Prefer pairing it with
 `--skill <name>` or a denylist so migrations stay focused.
 
 `--overwrite` is the stronger clean-start mode. It includes destination
@@ -591,7 +595,7 @@ config; agent support is not enabled by the default template.
 For legacy raw links, correct links are no-ops. Same-name files, directories, and unexpected/dangling
 symlinks block the entire destination apply unless `--adopt` is explicitly used.
 Adoption moves the entry (not a symlink's target) to
-`~/.cache/aiskillsync-migration/<timestamp>/agents/<destination>/<name>.md` before
+`~/.local/state/aiskillsync/backups/<timestamp>/agents/<destination>/<name>.md` before
 linking; existing backup paths are never overwritten. Apply rechecks destination
 state and source branches before writing. If linking an adopted entry fails, it
 attempts to restore that entry. A multi-file filesystem failure can still leave

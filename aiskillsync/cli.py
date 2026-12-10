@@ -45,6 +45,7 @@ from .discovery import (
 from .lanes import effective_config, load_active_lanes, resolve_switch, save_active_lane
 from .windows_mount import is_windows_destination
 from .sync import (
+    ADOPTION_RECEIPT_NAME,
     SyncAction,
     SyncPlan,
     add_profile_manifest_prunes,
@@ -1018,6 +1019,7 @@ def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 print(f"  {item}", file=stdout)
     if linked and plan.backup_root is not None and plan.adoptions:
         print(f"Backups written to: {plan.backup_root}", file=stdout)
+        print(f"Adoption receipt: {plan.backup_root / ADOPTION_RECEIPT_NAME}", file=stdout)
     if not result.created and not result.pruned:
         print("No symlinks needed" if not any(a.status.key == "managed-copy" for a in plan.actions)
               else "No managed copies needed", file=stdout)

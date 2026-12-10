@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import subprocess
 import shutil
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import urlparse
 
 from .config import BridgeConfig, Config, atomic_write_text
-from . import managed_copies
+from . import __version__, managed_copies
 from .windows_mount import is_windows_destination
 from .discovery import (
     BridgeDiscovery,
@@ -711,6 +713,10 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
                 f"destination changed before repoint: {action.destination}:{action.skill.name} "
                 f"no longer links into {action.managed_source_root}"
             )
+    # The receipt goes first: if a later step fails, it still says what was
+    # about to move and where its backup belongs.
+    if plan.adoptions:
+        write_adoption_receipt(plan)
     # Retire legacy link ownership before a copy may supersede or remove it.
     # A failed manifest write must block the corresponding filesystem mutation.
     for action in plan.actions:
@@ -1034,8 +1040,88 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
 
 
 def make_backup_root() -> Path:
+    """A fresh backup directory in durable per-user state, not a cache."""
+
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    return Path.home() / ".cache" / "aiskillsync-migration" / timestamp
+    return Path.home() / ".local" / "state" / "aiskillsync" / "backups" / timestamp
+
+
+ADOPTION_RECEIPT_NAME = "receipt.json"
+
+
+def tree_digest(path: Path) -> str:
+    """sha256 over a tree's relative names, entry kinds, and file bytes.
+
+    Symlinks are recorded by their link text and never followed, so a copy
+    and its source digest equally only when their contents match.
+    """
+
+    digest = hashlib.sha256()
+
+    def add(entry: Path, relative: str) -> None:
+        name = relative.encode("utf-8", "surrogateescape")
+        if entry.is_symlink():
+            digest.update(b"L " + name + b" " + os.fsencode(os.readlink(entry)) + b"\n")
+        elif entry.is_dir():
+            digest.update(b"D " + name + b"\n")
+            for child in sorted(entry.iterdir(), key=lambda item: item.name):
+                add(child, f"{relative}/{child.name}" if relative else child.name)
+        elif entry.is_file():
+            file_digest = hashlib.sha256()
+            with entry.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    file_digest.update(chunk)
+            digest.update(b"F " + name + b" " + file_digest.hexdigest().encode() + b"\n")
+        else:
+            # Sockets and FIFOs: record presence only; reading could block.
+            digest.update(b"O " + name + b"\n")
+
+    add(path, "")
+    return digest.hexdigest()
+
+
+def _adoption_receipt_entry(plan: SyncPlan, action: SyncAction) -> dict[str, Any]:
+    former = action.status.path
+    source_digest = tree_digest(action.skill.path)
+    entry: dict[str, Any] = {
+        "destination": action.destination,
+        "skill": action.skill.name,
+        "former_path": str(former),
+        "backup_path": str(_backup_path(plan.backup_root, action)),
+        "source_bridge": action.skill.bridge.name,
+        "source_path": str(action.skill.path),
+        "source_sha256": source_digest,
+        "profile": action.profile_name,
+    }
+    if former.is_symlink():
+        entry.update(kind="symlink", symlink_target=os.readlink(former), sha256=None, identical_to_source=False)
+    else:
+        former_digest = tree_digest(former)
+        entry.update(
+            kind="directory" if former.is_dir() else "file",
+            symlink_target=None,
+            sha256=former_digest,
+            identical_to_source=former.is_dir() and former_digest == source_digest,
+        )
+    return entry
+
+
+def write_adoption_receipt(plan: SyncPlan) -> Path:
+    """Record what each adoption will move, written before anything is moved."""
+
+    assert plan.backup_root is not None
+    receipt = {
+        "version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "aiskillsync_version": __version__,
+        "backup_root": str(plan.backup_root),
+        "entries": [_adoption_receipt_entry(plan, action) for action in plan.adoptions],
+    }
+    path = plan.backup_root / ADOPTION_RECEIPT_NAME
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"adoption receipt already exists: {path}")
+    atomic_write_text(path, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    return path
 
 
 def _backup_path(backup_root: Path | None, action: SyncAction) -> Path:

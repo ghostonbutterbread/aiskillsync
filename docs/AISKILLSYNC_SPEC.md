@@ -321,8 +321,9 @@ Adoption behavior:
 
 - `--adopt` turns same-name destination conflicts into adoption actions.
 - Existing destination entries are moved under
-  `~/.cache/aiskillsync-migration/<timestamp>/<destination>/<skill>/` before the
-  symlink is created.
+  `~/.local/state/aiskillsync/backups/<timestamp>/<destination>/<skill>/` before the
+  symlink is created, and `<timestamp>/receipt.json` records each entry's
+  provenance and sha256 tree digest before the first move.
 - `--dry-run --adopt` reports the planned backup root and adoption actions but
   does not move or link anything.
 - `--overwrite` includes adoption behavior and also force-refreshes selected

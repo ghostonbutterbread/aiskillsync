@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from aiskillsync import cli as cli_module
 from aiskillsync.config import DEFAULT_CONFIG_TEXT, load_config, parse_simple_yaml
+from aiskillsync.sync import tree_digest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2880,16 +2882,42 @@ sync:
             )
             link = codex / "legacy"
             target = link.resolve() if link.is_symlink() else None
-            backups = list((home / ".cache" / "aiskillsync-migration").glob("*/codex/legacy"))
+            backups = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/codex/legacy"))
             backup_note = backups[0] / "local-note.md" if backups else None
             backup_note_exists = backup_note is not None and backup_note.is_file()
+            receipt_path = backups[0].parent.parent / "receipt.json" if backups else None
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path else {}
+            backup_digest = tree_digest(backups[0]) if backups else None
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ADOPT codex:legacy", result.stdout)
         self.assertIn("Backups written to:", result.stdout)
+        self.assertIn(f"Adoption receipt: {receipt_path}", result.stdout)
         self.assertEqual(target, source.resolve())
         self.assertEqual(len(backups), 1)
         self.assertTrue(backup_note_exists)
+        [entry] = receipt["entries"]
+        self.assertEqual(entry["destination"], "codex")
+        self.assertEqual(entry["skill"], "legacy")
+        self.assertEqual(entry["former_path"], str(old))
+        self.assertEqual(entry["backup_path"], str(backups[0]))
+        self.assertEqual(entry["kind"], "directory")
+        self.assertEqual(entry["source_bridge"], "local")
+        self.assertEqual(entry["sha256"], backup_digest)
+        self.assertFalse(entry["identical_to_source"])
+
+    def test_tree_digest_tracks_contents_and_symlink_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            first = self.write_skill(base / "a", "skill", "same")
+            second = self.write_skill(base / "b", "skill", "same")
+            self.assertEqual(tree_digest(first), tree_digest(second))
+            (second / "extra.md").write_text("more", encoding="utf-8")
+            self.assertNotEqual(tree_digest(first), tree_digest(second))
+            (second / "extra.md").unlink()
+            (first / "link").symlink_to("SKILL.md")
+            (second / "link").symlink_to("other.md")
+            self.assertNotEqual(tree_digest(first), tree_digest(second))
 
     def test_sync_overwrite_alias_backs_up_existing_directory_and_links(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2920,7 +2948,7 @@ sync:
             )
             link = codex / "legacy"
             target = link.resolve() if link.is_symlink() else None
-            backups = list((home / ".cache" / "aiskillsync-migration").glob("*/codex/legacy"))
+            backups = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/codex/legacy"))
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ADOPT codex:legacy", result.stdout)
@@ -2961,7 +2989,7 @@ sync:
                     result = cli_module.cmd_sync(args, stdout, stderr)
             link = codex / "legacy"
             target = link.resolve() if link.is_symlink() else None
-            backups = list((home / ".cache" / "aiskillsync-migration").glob("*/codex/legacy"))
+            backups = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/codex/legacy"))
 
         self.assertEqual(result, 0, stdout.getvalue() + stderr.getvalue())
         self.assertIn("Overwrite these destination entries after backup? [y/N]", stdout.getvalue())
@@ -3037,7 +3065,7 @@ sync:
             )
             old_is_dir = old.is_dir()
             old_is_link = old.is_symlink()
-            backups_root_exists = (home / ".cache" / "aiskillsync-migration").exists()
+            backups_root_exists = (home / ".local" / "state" / "aiskillsync" / "backups").exists()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PLAN backup root:", result.stdout)
