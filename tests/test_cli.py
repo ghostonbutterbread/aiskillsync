@@ -1445,6 +1445,76 @@ sync:
         self.assertIn("SKIP repo disabled-bridge: disabled", result.stdout)
         self.assertIn("disabled skill dirs missing SKILL.md", result.stdout)
 
+    def test_doctor_accepts_profile_only_config_without_default_destinations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bridge = base / "bridge"
+            dest = base / "isolated"
+            self.write_skill(bridge / "skills", "alpha")
+            dest.mkdir()
+            config = base / "config.yaml"
+            config.write_text(
+                f"""bridges:
+  - name: local-bridge
+    path: {bridge}
+    skills_path: skills
+
+ai_skill_paths:
+  isolated: {dest}
+
+profile_sets:
+  only:
+    destination: isolated
+    sources:
+      - bridge: local-bridge
+""",
+                encoding="utf-8",
+            )
+
+            result = self.run_cli("--config", str(config), "doctor")
+            loaded = load_config(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("OK sync.default_destinations configured", result.stdout)
+        self.assertEqual(loaded.sync.default_destinations, ())
+
+    def test_implicit_default_destinations_keep_configured_stock_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = base / "config.yaml"
+            config.write_text(
+                f"""ai_skill_paths:
+  claude: {base / "claude"}
+  codex: {base / "codex"}
+  ghost: {base / "ghost"}
+""",
+                encoding="utf-8",
+            )
+            self.assertEqual(load_config(config).sync.default_destinations, ("codex", "claude"))
+
+    def test_doctor_explains_explicit_unknown_default_destinations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dest = base / "isolated"
+            dest.mkdir()
+            config = base / "config.yaml"
+            config.write_text(
+                f"""ai_skill_paths:
+  isolated: {dest}
+
+sync:
+  default_destinations:
+    - codex
+""",
+                encoding="utf-8",
+            )
+
+            result = self.run_cli("--config", str(config), "doctor")
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("FAIL sync.default_destinations configured: codex", result.stdout)
+        self.assertIn("default_destinations: []", result.stdout)
+
     def test_sync_selects_bridge_by_name_and_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

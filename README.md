@@ -231,6 +231,10 @@ apostrophe by doubling it. Overlay instructions and string-list items must each
 be a single line; non-ASCII line separators are rejected in the overlay subtree.
 Serialization rejects values or keys that cannot round-trip without changes.
 
+When `sync.default_destinations` is omitted, it defaults to whichever of
+`codex` and `claude` are configured in `ai_skill_paths` (possibly none), so a
+profile-only config with other destination names passes `doctor`.
+
 When `--config` is omitted and the default config file is missing, `config`,
 `list`, `doctor`, and `sync` create the parent directories and write this
 template before loading it. `config --default` only prints the template.

@@ -2201,7 +2201,9 @@ def _print_destination_checks(
     if missing_default_destinations:
         print(
             "FAIL sync.default_destinations configured: "
-            + ", ".join(missing_default_destinations),
+            + ", ".join(missing_default_destinations)
+            + " (not in ai_skill_paths; list configured destinations or set"
+            " 'default_destinations: []')",
             file=stdout,
         )
     else:
