@@ -3,31 +3,41 @@
 ## Versioning and pipx releases
 
 `aiskillsync` is consumed as a pipx-installed CLI. **Every commit that changes
-this repository must bump the patch version by one** in both places:
+this repository must bump the patch version by one** in `pyproject.toml` →
+`[project].version`. That is the only place the version is written:
+`aiskillsync/__init__.py` derives `__version__` from the installed package
+metadata or, in a checkout, from `pyproject.toml`, and
+`tests/test_version_consistency.py` fails if a literal comes back. Versioning is
+simple patch-only increments: `0.1.0` → `0.1.1` → `0.1.2`.
 
-- `pyproject.toml` → `[project].version`
-- `aiskillsync/__init__.py` → `__version__`
-
-Keep the values identical. Current versioning is simple patch-only increments:
-`0.1.0` → `0.1.1` → `0.1.2`.
-
-Before committing, verify both `aiskillsync --version` and package metadata
-report the new version. After pushing, installations created from the GitHub
-source can update with:
-
-```bash
-pipx upgrade aiskillsync
-```
-
-For this workflow, install from the repository source once rather than from a
-local checkout:
+Before committing, check that the checkout and the built package metadata both
+report the new version. Do not assume the ambient Python has the `build`
+module; `uv build` brings its own isolated build environment:
 
 ```bash
-pipx install git+https://github.com/ghostonbutterbread/aiskillsync.git
+python3 -m aiskillsync --version             # run from the checkout root
+out=$(mktemp -d)
+uv build --wheel --out-dir "$out"            # or: uvx --from build pyproject-build --wheel --outdir "$out"
+unzip -p "$out"/aiskillsync-*.whl '*.dist-info/METADATA' | grep '^Version:'
+rm -rf build aiskillsync.egg-info            # a stale egg-info in the checkout shadows pyproject's version
 ```
 
-Do not use `pipx --force` as the normal update mechanism; a new version and
-`pipx upgrade` are the expected release path.
+## Activating a lane
+
+The `aiskillsync` command on PATH is a pipx venv installed from GitHub. A source
+build, a worktree, or `python3 -m aiskillsync` from a checkout never updates
+it. A change is active only after it is merged and pushed to a lane branch and
+the CLI is reinstalled from that branch:
+
+```bash
+pipx install --force git+https://github.com/ghostonbutterbread/aiskillsync.git@beta   # beta lane
+pipx install --force git+https://github.com/ghostonbutterbread/aiskillsync.git        # default branch
+aiskillsync --version                        # must print the version you just pushed
+```
+
+`--force` reinstalls from the named branch, which is also how you switch lanes.
+To see which lane a host runs, read `package_or_url` in
+`~/.local/share/pipx/venvs/aiskillsync/pipx_metadata.json`.
 
 ## Change discipline
 

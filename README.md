@@ -71,6 +71,10 @@ aiskillsync --help
 aiskillsync init --dry-run
 ```
 
+A checkout install is a snapshot: later source edits or builds do not update
+it. To run a lane branch from GitHub (how managed hosts install it), see
+"Activating a lane" in [AGENTS.md](AGENTS.md).
+
 Or install into the active Python environment with pip:
 
 ```bash
