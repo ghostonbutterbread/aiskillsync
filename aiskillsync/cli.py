@@ -53,6 +53,7 @@ from .sync import (
     build_sync_plan,
     make_backup_root,
     materialize_repositories_for_sync,
+    missing_include_error,
     remove_pruned_profile_manifest_records,
     select_bridge_configs,
     update_profile_projection_manifest,
@@ -1322,10 +1323,19 @@ def _build_sync_requests_plan(
             skipped_missing_repos=skipped_missing_repos,
             backup_root=backup_root,
             profile_name=request.profile_name,
+            report_missing_includes=len(requests) == 1,
         )
         for index, request in enumerate(requests)
     )
-    if not args.skill and not denylist:
+    # Across several profiles a selected skill only has to exist in one of them.
+    missing_everywhere = (
+        frozenset.intersection(*(frozenset(plan.missing_include_skills) for plan in plans))
+        if len(plans) > 1
+        else frozenset()
+    )
+    # A --repo narrowed profile is a partial projection, like --skill; it must
+    # not prune the profile's records for sources it left out.
+    if not args.skill and not args.repo and not denylist:
         plans = tuple(
             add_profile_manifest_prunes(plan, request.config.path)
             for plan, request in zip(plans, requests)
@@ -1339,7 +1349,10 @@ def _build_sync_requests_plan(
         ),
         actions=tuple(action for plan in plans for action in plan.actions),
         notices=tuple(notice for plan in plans for notice in plan.notices),
-        errors=tuple(error for plan in plans for error in plan.errors),
+        errors=(
+            *(error for plan in plans for error in plan.errors),
+            *((missing_include_error(missing_everywhere),) if missing_everywhere else ()),
+        ),
         backup_root=backup_root,
         duplicate_skills={name: skills for plan in plans for name, skills in plan.duplicate_skills.items()},
     )
@@ -1348,12 +1361,12 @@ def _build_sync_requests_plan(
 def _resolve_sync_request(config: Config, args: argparse.Namespace) -> SyncRequest:
     profile_name = getattr(args, "profile", None)
     if profile_name:
-        if args.terms or args.repo or args.dest:
+        if args.terms or args.dest:
             return SyncRequest(
                 config=config,
                 repo_selectors=(),
                 destinations=(),
-                errors=("--profile cannot be combined with destinations or repo selectors",),
+                errors=("--profile cannot be combined with destinations; use --repo to narrow it to its sources",),
             )
         profile = next((item for item in config.profile_sets if item.name == profile_name), None)
         if profile is None:
@@ -1363,7 +1376,22 @@ def _resolve_sync_request(config: Config, args: argparse.Namespace) -> SyncReque
                 destinations=(),
                 errors=(f"unknown profile: {profile_name}",),
             )
-        return _profile_sync_request(config, profile)
+        request = _profile_sync_request(config, profile)
+        if not args.repo:
+            return request
+        sources = tuple(source.bridge for source in profile.sources)
+        outside = [repo for repo in args.repo if repo not in sources]
+        if outside:
+            return SyncRequest(
+                config=config,
+                repo_selectors=(),
+                destinations=(),
+                errors=(
+                    f"--repo with --profile {profile_name} must name its sources ({', '.join(sources)}); "
+                    f"not a source: {', '.join(outside)}",
+                ),
+            )
+        return replace(request, repo_selectors=tuple(name for name in sources if name in args.repo))
 
     terms = tuple(args.terms)
     repo_options = tuple(args.repo)

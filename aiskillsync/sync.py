@@ -57,6 +57,7 @@ class SyncPlan:
     backup_root: Path | None = None
     duplicate_skills: dict[str, tuple[Skill, ...]] = field(default_factory=dict)
     profile_name: str | None = None
+    missing_include_skills: tuple[str, ...] = ()
 
     @property
     def has_blockers(self) -> bool:
@@ -266,8 +267,14 @@ def build_sync_plan(
     skipped_missing_repos: tuple[str, ...] = (),
     backup_root: Path | None = None,
     profile_name: str | None = None,
+    report_missing_includes: bool = True,
 ) -> SyncPlan:
-    """Build a sync plan without mutating local repos or destination paths."""
+    """Build a sync plan without mutating local repos or destination paths.
+
+    With ``report_missing_includes`` false, selected skill names this plan's
+    repos lack are left in ``missing_include_skills`` for the caller to judge,
+    as a multi-profile sync does across all its profiles.
+    """
 
     discoveries = discover_bridges(config)
     selected, selection_errors = select_bridges(discoveries, selectors)
@@ -363,18 +370,18 @@ def build_sync_plan(
         )
 
     selected_names = {skill.name for skill in selected_skills}
-    missing_includes = include_skill_names - selected_names
+    # With no repo selected, another error already says why; a "not found"
+    # on top of it only misleads.
+    missing_includes = include_skill_names - selected_names if selected else set()
     if missing_includes:
         if skipped_missing_repo_names and not selected_skills:
             notices.append(
                 "SKIP selected skill lookup because repo sync was skipped: "
                 + ", ".join(sorted(missing_includes))
             )
-        else:
-            errors.append(
-                "selected skill names not found in selected repos: "
-                + ", ".join(sorted(missing_includes))
-            )
+            missing_includes = set()
+        elif report_missing_includes:
+            errors.append(missing_include_error(missing_includes))
     if exclude_skill_names:
         notices.append(
             "SKIP migration denylist: " + ", ".join(sorted(exclude_skill_names))
@@ -449,7 +456,12 @@ def build_sync_plan(
         backup_root=backup_root,
         duplicate_skills=duplicate_skills,
         profile_name=profile_name,
+        missing_include_skills=tuple(sorted(missing_includes)),
     )
+
+
+def missing_include_error(names: set[str] | frozenset[str]) -> str:
+    return "selected skill names not found in selected repos: " + ", ".join(sorted(names))
 
 
 def _plan_copy(config_path: Path, dest_name: str, root: Path, skill: Skill,

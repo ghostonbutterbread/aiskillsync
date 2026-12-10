@@ -768,8 +768,11 @@ that it has no destinations rather than falling back to default destinations.
 After a successful non-dry-run profile sync, `profile-projections.json` beside
 the config records that profile's canonical managed links. Removing a source
 later prunes only a still-matching recorded link; dry runs never write this
-manifest and first use never guesses legacy ownership. Other destination/repo
-selector forms are rejected while profile sets are active,
+manifest and first use never guesses legacy ownership. `sync --profile <name>
+--repo <source>` narrows a group to some of its own sources (a `--repo` that is
+not a source of the group is rejected) and, like `--skill`, never prunes the
+group's other recorded links. Other destination/repo selector forms are
+rejected while profile sets are active,
 which avoids bypassing their policy. Prefer repository-level selection: omit a
 dedicated job-search bridge from Claude/Codex rather than filtering a
 general-purpose bridge. For categorized bridges, omitting `include_categories`
@@ -780,9 +783,18 @@ inclusion is omitted. Category selectors are invalid on flat bridges.
 Focused skill filters:
 
 ```bash
+# Without profile_sets: destination-first
 aiskillsync sync codex --repo bounty-harness --skill xss
 aiskillsync sync main --repo bounty-harness --skill xss --skill bypass
+
+# With profile_sets: name the group, optionally narrow it to one of its sources
+aiskillsync sync --profile security --repo bounty-harness --skill xss
+aiskillsync sync --profile security --skill xss
+aiskillsync sync all --skill xss   # every group whose sources provide xss
 ```
+
+With `sync all --skill`, a selected skill has to exist in at least one group;
+groups that do not provide it are left unchanged.
 
 Opt-in migration/adoption:
 
