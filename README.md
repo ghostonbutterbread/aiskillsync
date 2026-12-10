@@ -825,6 +825,10 @@ sync requires the path to be a git repo and runs `git -C <path> pull
 With `--overwrite`, that pull is replaced by `fetch --prune`, `reset --hard`,
 and `clean -fd`; any non-zero command blocks the sync before symlink creation.
 Disabled repos are never cloned, pulled, or force-refreshed.
+A `--skill` run pulls only the selected repos that already provide a selected
+skill locally; if a selected skill is in no local checkout yet, every selected
+repo is pulled as before. `--no-pull` (on `sync` and `switch`) skips pulls and
+force-refreshes for that run while still cloning missing repos.
 
 Sync output ends with a concise summary of repo actions, destination actions,
 and final status (`applied`, `dry-run`, or `blocked`). Terminal output colors

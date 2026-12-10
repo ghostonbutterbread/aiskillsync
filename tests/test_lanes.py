@@ -102,6 +102,29 @@ sync:
             state = json.loads((base / "active-stack.json").read_text(encoding="utf-8"))
             self.assertEqual(state["lanes"], {"policies": "beta"})
 
+    def test_switch_no_pull_plans_no_repo_pull(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            self.write_skill(base / "stable", "shared")
+            self.write_skill(base / "beta", "shared")
+            self.init_repo(base / "stable", "main")
+            self.init_repo(base / "beta", "beta")
+            (base / "destination").mkdir()
+            config = self.write_config(base)
+            config.write_text(
+                config.read_text(encoding="utf-8").replace("pull_before_sync: false", "pull_before_sync: true"),
+                encoding="utf-8",
+            )
+            outputs = {}
+            for flags in ((), ("--no-pull",)):
+                stdout = io.StringIO()
+                with patch("sys.stdout", stdout):
+                    self.assertEqual(main(["--config", str(config), "switch", "beta", "--dry-run", *flags]), 0)
+                outputs[flags] = stdout.getvalue()
+
+        self.assertIn("pull --ff-only", outputs[()])
+        self.assertNotIn("pull --ff-only", outputs[("--no-pull",)])
+
     def test_switch_writes_resolved_runtime_context(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

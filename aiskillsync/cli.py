@@ -202,6 +202,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     sync_parser.add_argument(
+        "--no-pull",
+        action="store_true",
+        help=(
+            "do not pull or force-refresh existing repo checkouts this run, even when "
+            "pull_before_sync is enabled; missing repos may still be cloned. Without it, "
+            "a --skill run pulls only the repos that provide the selected skills"
+        ),
+    )
+    sync_parser.add_argument(
         "-v",
         "--verbose",
         action="count",
@@ -233,6 +242,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--dest", action="append", default=[], help="destination name to switch; repeat for multiple destinations"
     )
     switch_parser.add_argument("--dry-run", action="store_true", help="preview the lane switch without changes")
+    switch_parser.add_argument(
+        "--no-pull", action="store_true", help="do not pull existing repo checkouts this run"
+    )
     switch_parser.add_argument("-v", "--verbose", action="count", default=0, help="increase sync output detail")
     switch_parser.set_defaults(func=cmd_switch)
 
@@ -693,6 +705,7 @@ def cmd_switch(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         overwrite_local_copies=False,
         dry_run=args.dry_run,
         apply=False,
+        no_pull=args.no_pull,
         verbose=args.verbose,
         lane_overrides={group: lane},
         skills_only=True,
@@ -798,6 +811,8 @@ def _lane_stale_links(
 def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     configured = _load_config(args)
     config = effective_config(configured, getattr(args, "lane_overrides", None))
+    if getattr(args, "no_pull", False):
+        config = replace(config, sync=replace(config.sync, pull_before_sync=False))
     if config.sync.mode != "symlink":
         print(
             f"aiskillsync: unsupported sync.mode {config.sync.mode!r}; only 'symlink' is supported",
@@ -838,12 +853,14 @@ def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     ))
     if "all" not in request.repo_selectors:
         request = replace(request, repo_selectors=tuple(dict.fromkeys((*request.repo_selectors, *agent_sources))))
+    pull_bridges = _focused_pull_bridges(request.config, request.repo_selectors, tuple(args.skill))
     repo_preflight = _sync_repo_preflight(
         request.config,
         request.repo_selectors,
         dry_run=dry_run,
         stdin=sys.stdin,
         stdout=stdout,
+        pull_bridges=pull_bridges,
     )
     materialization = materialize_repositories_for_sync(
         request.config,
@@ -852,6 +869,7 @@ def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         force_repo_refresh=args.overwrite_local_copies,
         skip_clone_bridges=frozenset(repo_preflight.skip_clone_bridges),
         skip_pull_bridges=frozenset(repo_preflight.skip_pull_bridges),
+        pull_bridges=pull_bridges,
     )
     agent_only = bool(sync_agents and agent_profiles and (
         (config.profile_sets and not any(name in config.ai_skill_paths for profile in config.profile_sets
@@ -1377,6 +1395,34 @@ def _resolve_sync_request(config: Config, args: argparse.Namespace) -> SyncReque
     return _with_adhoc_repositories(config, repo_selectors, ())
 
 
+def _focused_pull_bridges(
+    config: Config, selectors: tuple[str, ...], skills: tuple[str, ...]
+) -> frozenset[str] | None:
+    """Selected bridges a --skill run should pull: those providing a selected skill.
+
+    None means pull every selected bridge, as an unfocused sync does. That is
+    also the answer when a selected skill is in no local checkout yet, because
+    it may exist only upstream.
+    """
+
+    if not skills:
+        return None
+    selected, errors = select_bridge_configs(config.bridges, selectors)
+    if errors:
+        return None
+    selected_names = {bridge.name for bridge in selected}
+    providers: dict[str, set[str]] = {}
+    for discovery in discover_bridges(config):
+        if discovery.bridge.name not in selected_names:
+            continue
+        for skill in discovery.skills:
+            if skill.name in skills:
+                providers.setdefault(skill.name, set()).add(discovery.bridge.name)
+    if set(skills) - set(providers):
+        return None
+    return frozenset(name for names in providers.values() for name in names)
+
+
 def _sync_repo_preflight(
     config: Config,
     selectors: tuple[str, ...],
@@ -1384,6 +1430,7 @@ def _sync_repo_preflight(
     dry_run: bool,
     stdin: TextIO,
     stdout: TextIO,
+    pull_bridges: frozenset[str] | None = None,
 ) -> SyncRepoPreflight:
     if dry_run:
         return SyncRepoPreflight()
@@ -1402,7 +1449,7 @@ def _sync_repo_preflight(
             continue
 
         action = _repo_git_sync_action(config, bridge)
-        if action is None:
+        if action is None or (action == "pull" and pull_bridges is not None and bridge.name not in pull_bridges):
             continue
 
         auth_url = _repo_auth_url(bridge, action)

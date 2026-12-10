@@ -126,8 +126,13 @@ def materialize_repositories_for_sync(
     skip_clone_bridges: frozenset[str] = frozenset(),
     skip_pull_bridges: frozenset[str] = frozenset(),
     report_skill_changes: bool = True,
+    pull_bridges: frozenset[str] | None = None,
 ) -> RepositoryMaterialization:
-    """Clone or update selected enabled repos for sync only."""
+    """Clone or update selected enabled repos for sync only.
+
+    ``pull_bridges`` limits pulls to the named bridges (a focused --skill run);
+    other selected bridges are still cloned when missing but not pulled.
+    """
 
     selected, selection_errors = select_bridge_configs(config.bridges, selectors)
     if selection_errors:
@@ -152,6 +157,7 @@ def materialize_repositories_for_sync(
                 skip_clone=bridge.name in skip_clone_bridges,
                 skip_pull=bridge.name in skip_pull_bridges,
                 report_skill_changes=report_skill_changes,
+                focused_out=pull_bridges is not None and bridge.name not in pull_bridges,
             )
             for bridge in group
         )
@@ -184,6 +190,7 @@ def _materialize_bridge(
     skip_clone: bool,
     skip_pull: bool,
     report_skill_changes: bool,
+    focused_out: bool = False,
 ) -> RepositoryMaterialization:
     if not bridge.enabled:
         return RepositoryMaterialization()
@@ -208,6 +215,10 @@ def _materialize_bridge(
             return RepositoryMaterialization(errors=(branch_error,))
     if not config.sync.pull_before_sync:
         return RepositoryMaterialization()
+    if focused_out:
+        return RepositoryMaterialization(
+            notices=(f"SKIP repo {bridge.name}: not pulled; it provides none of the selected skills",)
+        )
     if skip_pull:
         return RepositoryMaterialization(
             notices=(f"SKIP repo {bridge.name}: pull skipped because GitHub auth was not confirmed",)

@@ -3254,6 +3254,78 @@ sync:
         self.assertIn(f"-C {bridge} pull --ff-only", log_text)
         self.assertFalse(created)
 
+    def _two_pulled_bridges(self, base: Path) -> tuple[Path, Path, Path, Path]:
+        alpha, beta, codex = base / "alpha", base / "beta", base / "codex"
+        codex.mkdir()
+        for bridge, skill in ((alpha, "xss"), (beta, "other")):
+            self.write_skill(bridge / "skills", skill)
+            (bridge / ".git").mkdir()
+        config = base / "config.yaml"
+        config.write_text(
+            f"""bridges:
+  - name: alpha
+    path: {alpha}
+    skills_path: skills
+  - name: beta
+    path: {beta}
+    skills_path: skills
+
+ai_skill_paths:
+  codex: {codex}
+
+sync:
+  pull_before_sync: true
+  clone_if_missing: false
+  default_destinations:
+    - codex
+""",
+            encoding="utf-8",
+        )
+        return config, alpha, beta, codex
+
+    def test_focused_skill_sync_pulls_only_repos_providing_the_skill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_git = self.write_fake_git(base)
+            log = base / "git.log"
+            config, alpha, beta, codex = self._two_pulled_bridges(base)
+            env = {"PATH": f"{fake_git}:{os.environ['PATH']}", "AISKILLSYNC_FAKE_GIT_LOG": str(log)}
+
+            result = self.run_cli("--config", str(config), "sync", "all", "--skill", "xss", env=env)
+            log_text = log.read_text(encoding="utf-8") if log.exists() else ""
+            linked = (codex / "xss").is_symlink()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"-C {alpha} pull --ff-only", log_text)
+        self.assertNotIn(f"-C {beta} pull", log_text)
+        self.assertIn("SKIP repo beta: not pulled; it provides none of the selected skills", result.stdout)
+        self.assertTrue(linked)
+
+    def test_focused_skill_sync_pulls_every_repo_when_skill_is_not_local(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config, alpha, beta, _codex = self._two_pulled_bridges(Path(tmp))
+
+            result = self.run_cli("--config", str(config), "sync", "all", "--skill", "upstream-only", "--dry-run")
+
+        self.assertIn(f"PLAN repo alpha: git -C {alpha} pull --ff-only", result.stdout)
+        self.assertIn(f"PLAN repo beta: git -C {beta} pull --ff-only", result.stdout)
+
+    def test_sync_no_pull_skips_every_pull_for_the_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_git = self.write_fake_git(base)
+            log = base / "git.log"
+            config, _alpha, _beta, codex = self._two_pulled_bridges(base)
+            env = {"PATH": f"{fake_git}:{os.environ['PATH']}", "AISKILLSYNC_FAKE_GIT_LOG": str(log)}
+
+            result = self.run_cli("--config", str(config), "sync", "all", "--no-pull", env=env)
+            log_text = log.read_text(encoding="utf-8") if log.exists() else ""
+            linked = sorted(path.name for path in codex.iterdir())
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("pull", log_text)
+        self.assertEqual(linked, ["other", "xss"])
+
     def test_sync_pull_before_sync_blocks_existing_non_git_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
