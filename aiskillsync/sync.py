@@ -76,6 +76,10 @@ class SyncPlan:
         return tuple(action for action in self.actions if action.action == "adopt")
 
     @property
+    def repoints(self) -> tuple[SyncAction, ...]:
+        return tuple(action for action in self.actions if action.action == "repoint")
+
+    @property
     def prunes(self) -> tuple[SyncAction, ...]:
         return tuple(action for action in self.actions if action.action == "prune")
 
@@ -268,12 +272,17 @@ def build_sync_plan(
     backup_root: Path | None = None,
     profile_name: str | None = None,
     report_missing_includes: bool = True,
+    managed_link_roots: tuple[Path, ...] = (),
 ) -> SyncPlan:
     """Build a sync plan without mutating local repos or destination paths.
 
     With ``report_missing_includes`` false, selected skill names this plan's
     repos lack are left in ``missing_include_skills`` for the caller to judge,
     as a multi-profile sync does across all its profiles.
+
+    A symlink resolving under one of ``managed_link_roots`` (the outgoing lane
+    of a switch) is aiskillsync's own link, so it is repointed in place
+    without a backup instead of being adopted.
     """
 
     discoveries = discover_bridges(config)
@@ -417,10 +426,20 @@ def build_sync_plan(
                 if managed_copies.record_path(config.path, status.path).exists():
                     errors.append(f"managed copy at {status.path}; remove it and its ownership record explicitly before changing projection mode")
                     continue
+                managed_root = (
+                    _managed_link_root(status.path, managed_link_roots)
+                    if status.key == "unexpected-symlink"
+                    else None
+                )
                 if status.key == "already-linked":
                     action = "skip"
                 elif status.key in MUTABLE_STATUSES:
                     action = "link"
+                elif managed_root is not None:
+                    action = "repoint"
+                    status = DestinationStatus(
+                        key=status.key, label="link into the outgoing lane", path=status.path, detail=status.detail
+                    )
                 elif status.key in CONFLICT_STATUSES and adopt:
                     action = "adopt"
                 elif status.key in CONFLICT_STATUSES:
@@ -435,6 +454,7 @@ def build_sync_plan(
                         status=status,
                         action=action,
                         profile_name=profile_name,
+                        managed_source_root=managed_root,
                     )
                 )
             if not include_skill_names and not exclude_skill_names:
@@ -458,6 +478,16 @@ def build_sync_plan(
         profile_name=profile_name,
         missing_include_skills=tuple(sorted(missing_includes)),
     )
+
+
+def _managed_link_root(path: Path, roots: tuple[Path, ...]) -> Path | None:
+    if not path.is_symlink():
+        return None
+    target = _canonical_path(path)
+    for root in roots:
+        if _is_relative_to(target, _canonical_path(root)):
+            return root
+    return None
 
 
 def missing_include_error(names: set[str] | frozenset[str]) -> str:
@@ -637,7 +667,7 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
     created: list[str] = []
     pruned: list[str] = []
     seen_action_paths: dict[Path, SyncAction] = {}
-    for action in (*plan.links, *plan.adoptions, *plan.prunes, *plan.copies):
+    for action in (*plan.links, *plan.adoptions, *plan.repoints, *plan.prunes, *plan.copies):
         action_path = _destination_action_path(action.status.path)
         previous = seen_action_paths.get(action_path)
         if previous is not None:
@@ -648,7 +678,8 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
             )
         seen_action_paths[action_path] = action
     for dest_root in {
-        action.destination_root for action in (*plan.links, *plan.adoptions, *plan.prunes, *plan.copies)
+        action.destination_root
+        for action in (*plan.links, *plan.adoptions, *plan.repoints, *plan.prunes, *plan.copies)
     }:
         conflict = destination_root_conflict(dest_root)
         if conflict is not None:
@@ -673,6 +704,13 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
                 f"destination changed before prune: {action.destination}:{action.skill.name} "
                 f"is no longer a stale managed symlink"
             )
+    for action in plan.repoints:
+        assert action.managed_source_root is not None
+        if _managed_link_root(action.status.path, (action.managed_source_root,)) is None:
+            raise ValueError(
+                f"destination changed before repoint: {action.destination}:{action.skill.name} "
+                f"no longer links into {action.managed_source_root}"
+            )
     # Retire legacy link ownership before a copy may supersede or remove it.
     # A failed manifest write must block the corresponding filesystem mutation.
     for action in plan.actions:
@@ -689,6 +727,10 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
     for action in plan.prunes:
         action.status.path.unlink()
         pruned.append(f"{action.destination}:{action.skill.name}")
+    for action in plan.repoints:
+        action.status.path.unlink()
+        action.status.path.symlink_to(action.skill.path, target_is_directory=True)
+        created.append(f"{action.destination}:{action.skill.name}")
     for action in plan.links:
         action.destination_root.mkdir(parents=True, exist_ok=True)
         action.status.path.symlink_to(action.skill.path, target_is_directory=True)
@@ -734,7 +776,7 @@ def add_profile_manifest_prunes(plan: SyncPlan, config_path: Path) -> SyncPlan:
     desired = {
         (_canonical_path(action.destination_root), action.skill.name)
         for action in plan.actions
-        if action.action in {"link", "skip", "adopt", "copy-create", "copy-refresh", "copy-migrate"}
+        if action.action in {"link", "skip", "adopt", "repoint", "copy-create", "copy-refresh", "copy-migrate"}
     }
     existing_paths = {_destination_action_path(action.status.path) for action in plan.prunes}
     stale_actions: list[SyncAction] = []
@@ -834,7 +876,7 @@ def update_profile_projection_manifest(plan: SyncPlan, config_path: Path) -> Non
             "source_root": str(_canonical_path(action.skill.bridge.skills_dir)),
         }
         for action in plan.actions
-        if action.action in {"link", "skip", "adopt"} and action.status.key != "managed-copy"
+        if action.action in {"link", "skip", "adopt", "repoint"} and action.status.key != "managed-copy"
     ]
     desired_keys = {(Path(record["destination_root"]), record["entry"]) for record in desired}
     retained = [

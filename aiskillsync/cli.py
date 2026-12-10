@@ -709,6 +709,8 @@ def cmd_switch(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         no_pull=args.no_pull,
         verbose=args.verbose,
         lane_overrides={group: lane},
+        # Links into the outgoing lane are ours: repoint them, do not back them up.
+        managed_link_roots=(old_bridge.skills_dir,),
         skills_only=True,
         switch_profiles=tuple(profile.name for profile in switch_profiles) if switch_profiles is not None else None,
     )
@@ -727,6 +729,7 @@ def cmd_switch(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             print(f"aiskillsync: could not persist active lane; restoring prior skill links: {exc}", file=stderr)
             rollback_args = argparse.Namespace(**vars(sync_args))
             rollback_args.lane_overrides = {}
+            rollback_args.managed_link_roots = (new_bridge.skills_dir,)
             rollback_result = 0 if switch_profiles == () else cmd_sync(rollback_args, stdout, stderr)
             if group == configured.bbh_launcher_lane_group:
                 try:
@@ -921,7 +924,7 @@ def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     # inside the skill source. Compare both the future entry and its current
     # resolved target, so already-projected links and aliased parents are safe.
     projected_skills = tuple(action for action in plan.actions
-                             if action.action in {"link", "adopt", "skip", "copy-create", "copy-refresh", "copy-migrate"})
+                             if action.action in {"link", "adopt", "repoint", "skip", "copy-create", "copy-refresh", "copy-migrate"})
     for agent_plan in agent_plans:
         for agent_action in agent_plan.actions:
             root = agent_action.path.parent.resolve(strict=False)
@@ -1324,6 +1327,7 @@ def _build_sync_requests_plan(
             backup_root=backup_root,
             profile_name=request.profile_name,
             report_missing_includes=len(requests) == 1,
+            managed_link_roots=tuple(getattr(args, "managed_link_roots", ())),
         )
         for index, request in enumerate(requests)
     )
@@ -2531,6 +2535,9 @@ def _format_sync_action(
     elif action.action == "adopt":
         verb = "ADOPT"
         color = "blue" if dry_run else "green"
+    elif action.action == "repoint":
+        verb = "REPOINT"
+        color = "blue" if dry_run else "green"
     elif action.action == "prune":
         verb = "PRUNE"
         color = "blue" if dry_run else "green"
@@ -2602,7 +2609,7 @@ def _repo_summary_counts(plan: SyncPlan) -> dict[str, int]:
 def _destination_summary_counts(plan: SyncPlan) -> dict[str, int]:
     errors = sum(1 for error in plan.errors if _is_destination_error(error))
     return {
-        "linked": len(plan.links),
+        "linked": len(plan.links) + len(plan.repoints),
         "adopted": len(plan.adoptions),
         "pruned": len(plan.prunes) + sum(action.action == "copy-prune" for action in plan.copies),
         "skipped": len(plan.skips),

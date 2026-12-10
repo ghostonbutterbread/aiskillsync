@@ -672,7 +672,8 @@ successful switch. The receipt records every active lane group's selected bridge
 resolved checkout root, configured branch, and current Git revision. It is the
 runtime integration input for optional cross-repository consumers; shared
 configuration continues to name logical bridges rather than another machine's
-absolute paths. A switch repoints shared skill names, and removes only stale
+absolute paths. A switch repoints shared skill names in place (`REPOINT`; a link
+into the outgoing lane is aiskillsync's own, so it is not backed up), and removes only stale
 symlinks that still point under the previously active lane source. It never
 deletes ordinary folders, local skill copies, or symlinks outside that prior lane
 source.

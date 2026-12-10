@@ -102,6 +102,30 @@ sync:
             state = json.loads((base / "active-stack.json").read_text(encoding="utf-8"))
             self.assertEqual(state["lanes"], {"policies": "beta"})
 
+    def test_switch_repoints_prior_lane_links_without_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            self.write_skill(base / "stable", "shared")
+            self.write_skill(base / "beta", "shared")
+            self.init_repo(base / "stable", "main")
+            self.init_repo(base / "beta", "beta")
+            (base / "destination").mkdir()
+            (base / "home").mkdir()
+            config = self.write_config(base)
+            self.assertEqual(main(["--config", str(config), "sync", "all"]), 0)
+
+            stdout = io.StringIO()
+            with patch.dict("os.environ", {"HOME": str(base / "home")}), patch("sys.stdout", stdout):
+                self.assertEqual(main(["--config", str(config), "switch", "beta"]), 0)
+            backups = list((base / "home").rglob("*"))
+            target = (base / "destination" / "shared").resolve()
+
+        self.assertIn("REPOINT test:shared link into the outgoing lane", stdout.getvalue())
+        self.assertNotIn("ADOPT", stdout.getvalue())
+        self.assertNotIn("BACKUP root", stdout.getvalue())
+        self.assertEqual(backups, [])
+        self.assertEqual(target, base / "beta" / "skills" / "shared")
+
     def test_switch_no_pull_plans_no_repo_pull(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
