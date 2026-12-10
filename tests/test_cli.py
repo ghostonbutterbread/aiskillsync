@@ -1591,6 +1591,30 @@ sync:
                 self.assertEqual(outputs[name].returncode, 0, outputs[name].stdout)
                 self.assertIn(line, outputs[name].stdout)
 
+    def test_doctor_reports_unreadable_git_state_not_a_clean_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "broken"
+            self.write_skill(repo / "skills", "alpha")
+            for args in (("init", "-q", "-b", "main", str(repo)), ("-C", str(repo), "add", "."),
+                         ("-c", "user.email=t@example.test", "-c", "user.name=T", "-C", str(repo),
+                          "commit", "-qm", "one")):
+                subprocess.run(["git", *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # A corrupt index still passes rev-parse, but `git status` fails.
+            (repo / ".git" / "index").write_text("garbage", encoding="utf-8")
+            dest = base / "dest"
+            dest.mkdir()
+            config = base / "config.yaml"
+            config.write_text(f"bridges:\n  - name: broken\n    path: {repo}\n\nai_skill_paths:\n  codex: {dest}\n",
+                              encoding="utf-8")
+
+            result = self.run_cli("--config", str(config), "doctor")
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("WARN repo broken: could not read git state: git status failed:", result.stdout)
+        self.assertNotIn("git checkout clean", result.stdout)
+        self.assertNotIn("detached HEAD", result.stdout)
+
     def test_sync_selects_bridge_by_name_and_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

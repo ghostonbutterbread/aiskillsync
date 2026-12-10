@@ -2381,6 +2381,9 @@ def _print_bridge_git_state(discoveries: tuple[BridgeDiscovery, ...], stdout: Te
         if state is None:
             continue
         prefix = f"repo {bridge.name}:"
+        if state.error is not None:
+            print(f"WARN {prefix} could not read git state: {state.error}", file=stdout)
+            continue
         problems = False
         if state.branch is None:
             problems = True

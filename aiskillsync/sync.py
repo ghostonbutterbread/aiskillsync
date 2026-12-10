@@ -1400,11 +1400,12 @@ class GitCheckoutState:
     upstream: str | None = None
     ahead: int = 0
     behind: int = 0
+    error: str | None = None
 
 
-def _git_output(path: Path, *args: str) -> str | None:
+def _git_run(path: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
     try:
-        result = subprocess.run(
+        return subprocess.run(
             # Read-only: never take the index lock in a checkout others may use.
             ["git", "--no-optional-locks", "-C", str(path), *args],
             text=True,
@@ -1414,27 +1415,45 @@ def _git_output(path: Path, *args: str) -> str | None:
         )
     except OSError:
         return None
-    return result.stdout if result.returncode == 0 else None
+
+
+def _git_failure(args: str, result: subprocess.CompletedProcess[str] | None) -> GitCheckoutState:
+    detail = "could not run git" if result is None else (result.stderr.strip().splitlines() or [f"exit {result.returncode}"])[0]
+    return GitCheckoutState(branch=None, dirty_paths=0, error=f"git {args} failed: {detail}")
 
 
 def git_checkout_state(path: Path) -> GitCheckoutState | None:
     """Local-only git state of a source checkout; never fetches.
 
     Ahead/behind compare against the upstream tracking ref as of the last
-    fetch. None when ``path`` is not a git checkout root.
+    fetch. None when ``path`` is not a git checkout root. A git failure is
+    returned in ``error`` so it is never mistaken for a clean tree or a
+    detached HEAD.
     """
 
     if not _is_git_repo_root(path):
         return None
-    status = _git_output(path, "status", "--porcelain")
-    branch = _git_output(path, "symbolic-ref", "--quiet", "--short", "HEAD")
-    upstream = _git_output(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
-    counts = _git_output(path, "rev-list", "--left-right", "--count", "HEAD...@{upstream}") if upstream else None
-    ahead, behind = (int(value) for value in counts.split()) if counts else (0, 0)
+    status = _git_run(path, "status", "--porcelain")
+    if status is None or status.returncode != 0:
+        return _git_failure("status", status)
+    head = _git_run(path, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if head is None or head.returncode not in (0, 1):
+        # With --quiet, exit 1 means only "HEAD is detached".
+        return _git_failure("symbolic-ref", head)
+    branch = head.stdout.strip() if head.returncode == 0 else None
+    # Fails with no upstream (or a detached HEAD), which is not an error here.
+    upstream_run = _git_run(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    upstream = upstream_run.stdout.strip() if upstream_run and upstream_run.returncode == 0 else None
+    ahead = behind = 0
+    if upstream:
+        counts = _git_run(path, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+        if counts is None or counts.returncode != 0:
+            return _git_failure("rev-list", counts)
+        ahead, behind = (int(value) for value in counts.stdout.split())
     return GitCheckoutState(
-        branch=branch.strip() if branch else None,
-        dirty_paths=len(status.splitlines()) if status else 0,
-        upstream=upstream.strip() if upstream else None,
+        branch=branch,
+        dirty_paths=len(status.stdout.splitlines()),
+        upstream=upstream,
         ahead=ahead,
         behind=behind,
     )
