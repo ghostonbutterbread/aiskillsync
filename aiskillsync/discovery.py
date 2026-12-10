@@ -42,12 +42,13 @@ class DoctorReport:
     duplicate_bridge_names: tuple[str, ...] = ()
     duplicate_skill_names: dict[str, tuple[Skill, ...]] = field(default_factory=dict)
     missing_default_destinations: tuple[str, ...] = ()
+    profile_selector_errors: tuple[str, ...] = ()
 
     @property
     def has_errors(self) -> bool:
         if self.duplicate_bridge_names or self.duplicate_skill_names:
             return True
-        if self.missing_default_destinations:
+        if self.missing_default_destinations or self.profile_selector_errors:
             return True
         for discovery in self.bridge_discoveries:
             if discovery.bridge.enabled:
@@ -224,6 +225,45 @@ def destination_summary(
     return summary
 
 
+def category_matches(category: str, selector: str) -> bool:
+    """True when a skill category is the selected category or nested under it."""
+
+    return category == selector or category.startswith(f"{selector}/")
+
+
+def profile_selector_errors(
+    config: Config, discoveries: tuple[BridgeDiscovery, ...]
+) -> tuple[str, ...]:
+    """Profile source selectors that sync would reject for the discovered skills.
+
+    Bridges that are disabled, inactive lanes, or not yet on disk are skipped:
+    there is nothing to compare against, and the bridge checks report them.
+    """
+
+    by_name = {discovery.bridge.name: discovery for discovery in discoveries}
+    errors: list[str] = []
+    for profile in config.profile_sets:
+        for source in profile.sources:
+            discovery = by_name.get(source.bridge)
+            if discovery is None or not discovery.bridge.enabled or not discovery.exists:
+                continue
+            prefix = f"profile {profile.name} source {source.bridge}:"
+            if (source.include_categories or source.exclude_categories) and (
+                discovery.bridge.skill_layout != "categorized"
+            ):
+                errors.append(f"{prefix} categories can only be selected from a categorized bridge")
+                continue
+            included = () if source.include_categories == ("all",) else source.include_categories
+            available = {skill.category for skill in discovery.skills}
+            for selector in (*included, *source.exclude_categories):
+                if not any(category_matches(category, selector) for category in available):
+                    errors.append(f"{prefix} unknown category {selector!r}")
+            missing_skills = sorted(set(source.include_skills) - {skill.name for skill in discovery.skills})
+            if missing_skills:
+                errors.append(f"{prefix} selected skills not found: " + ", ".join(missing_skills))
+    return tuple(errors)
+
+
 def build_doctor_report(config: Config) -> DoctorReport:
     discoveries = discover_bridges(config)
     skills = enabled_skills(discoveries)
@@ -235,4 +275,5 @@ def build_doctor_report(config: Config) -> DoctorReport:
         duplicate_bridge_names=duplicate_bridge_names(config),
         duplicate_skill_names=duplicate_skill_names(skills),
         missing_default_destinations=missing_default_destinations,
+        profile_selector_errors=profile_selector_errors(config, discoveries),
     )

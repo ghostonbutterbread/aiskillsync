@@ -71,6 +71,10 @@ aiskillsync --help
 aiskillsync init --dry-run
 ```
 
+A checkout install is a snapshot: later source edits or builds do not update
+it. To run a lane branch from GitHub (how managed hosts install it), see
+"Activating a lane" in [AGENTS.md](AGENTS.md).
+
 Or install into the active Python environment with pip:
 
 ```bash
@@ -169,9 +173,16 @@ under that bridge's `skills_path` to report changed skills; it does not walk and
 hash every skill file.
 
 `--adopt` is migration mode, not normal sync. It backs up same-name destination
-entries under `~/.cache/aiskillsync-migration/<timestamp>/...` and replaces
-them with symlinks to selected repo skills. Prefer pairing it with
-`--skill <name>` or a denylist so migrations stay focused.
+entries under `~/.local/state/aiskillsync/backups/<timestamp>/...` and replaces
+them with symlinks to selected repo skills. Before moving anything it writes
+`receipt.json` in that backup root: per entry the destination, skill, former
+path, backup path, kind (directory, file, or symlink and its target), a sha256
+tree digest, the replacing source bridge and its digest, and whether the old
+copy was identical to that source. Paths the digest cannot read are listed as
+`unreadable` rather than blocking the adoption. Prefer pairing it with
+`--skill <name>` or a denylist so migrations stay focused. Backups made before
+0.1.67 stay where they were written, under `~/.cache/aiskillsync-migration/<timestamp>/`;
+nothing moves them.
 
 `--overwrite` is the stronger clean-start mode. It includes destination
 adoption behavior and, when `sync.pull_before_sync: true`, force-refreshes
@@ -231,6 +242,12 @@ apostrophe by doubling it. Overlay instructions and string-list items must each
 be a single line; non-ASCII line separators are rejected in the overlay subtree.
 Serialization rejects values or keys that cannot round-trip without changes.
 
+When `sync.default_destinations` is omitted, it defaults to whichever of
+`codex` and `claude` are configured in `ai_skill_paths` (possibly none), so a
+profile-only config with other destination names passes `doctor`. Without
+`profile_sets`, an empty default makes `doctor` warn that a bare `sync` needs a
+named destination or `--dest`.
+
 When `--config` is omitted and the default config file is missing, `config`,
 `list`, `doctor`, and `sync` create the parent directories and write this
 template before loading it. `config --default` only prints the template.
@@ -245,10 +262,20 @@ summary.
 enabled repo local paths exist or have a repo URL, enabled repo
 `skills_path` directories exist when the local path already exists, skill
 directories contain `SKILL.md`, enabled repos do not export duplicate skill
-names, and destination entries are classified as missing, already linked,
+names, `profile_sets` category and skill selectors match what each enabled
+source discovers (the same check `sync` applies), and destination entries are
+classified as missing, already linked,
 regular directory/copy, unexpected symlink, or path conflict. Disabled repo
 checks are reported as `SKIP` unless a global check, such as duplicate repo
 names, still affects the exit status.
+
+For each enabled source that is a git checkout, `doctor` also reports its local
+git state without fetching: `WARN` for uncommitted paths (the projection serves
+them), a detached HEAD, or commits behind or ahead of the upstream tracking ref
+as of the last fetch, `WARN could not read git state` when a git command
+fails, and `OK` when the checkout is clean and level. These
+warnings do not change the exit status; run `git fetch` first for a current
+behind count.
 
 ## Repo Management
 
@@ -585,7 +612,7 @@ config; agent support is not enabled by the default template.
 For legacy raw links, correct links are no-ops. Same-name files, directories, and unexpected/dangling
 symlinks block the entire destination apply unless `--adopt` is explicitly used.
 Adoption moves the entry (not a symlink's target) to
-`~/.cache/aiskillsync-migration/<timestamp>/agents/<destination>/<name>.md` before
+`~/.local/state/aiskillsync/backups/<timestamp>/agents/<destination>/<name>.md` before
 linking; existing backup paths are never overwritten. Apply rechecks destination
 state and source branches before writing. If linking an adopted entry fails, it
 attempts to restore that entry. A multi-file filesystem failure can still leave
@@ -666,7 +693,8 @@ successful switch. The receipt records every active lane group's selected bridge
 resolved checkout root, configured branch, and current Git revision. It is the
 runtime integration input for optional cross-repository consumers; shared
 configuration continues to name logical bridges rather than another machine's
-absolute paths. A switch repoints shared skill names, and removes only stale
+absolute paths. A switch repoints shared skill names in place (`REPOINT`; a link
+into the outgoing lane is aiskillsync's own, so it is not backed up), and removes only stale
 symlinks that still point under the previously active lane source. It never
 deletes ordinary folders, local skill copies, or symlinks outside that prior lane
 source.
@@ -762,8 +790,11 @@ that it has no destinations rather than falling back to default destinations.
 After a successful non-dry-run profile sync, `profile-projections.json` beside
 the config records that profile's canonical managed links. Removing a source
 later prunes only a still-matching recorded link; dry runs never write this
-manifest and first use never guesses legacy ownership. Other destination/repo
-selector forms are rejected while profile sets are active,
+manifest and first use never guesses legacy ownership. `sync --profile <name>
+--repo <source>` narrows a group to some of its own sources (a `--repo` that is
+not a source of the group is rejected) and, like `--skill`, never prunes the
+group's other recorded links. Other destination/repo selector forms are
+rejected while profile sets are active,
 which avoids bypassing their policy. Prefer repository-level selection: omit a
 dedicated job-search bridge from Claude/Codex rather than filtering a
 general-purpose bridge. For categorized bridges, omitting `include_categories`
@@ -774,9 +805,18 @@ inclusion is omitted. Category selectors are invalid on flat bridges.
 Focused skill filters:
 
 ```bash
+# Without profile_sets: destination-first
 aiskillsync sync codex --repo bounty-harness --skill xss
 aiskillsync sync main --repo bounty-harness --skill xss --skill bypass
+
+# With profile_sets: name the group, optionally narrow it to one of its sources
+aiskillsync sync --profile security --repo bounty-harness --skill xss
+aiskillsync sync --profile security --skill xss
+aiskillsync sync all --skill xss   # every group whose sources provide xss
 ```
+
+With `sync all --skill`, a selected skill has to exist in at least one group;
+groups that do not provide it are left unchanged.
 
 Opt-in migration/adoption:
 
@@ -819,6 +859,10 @@ sync requires the path to be a git repo and runs `git -C <path> pull
 With `--overwrite`, that pull is replaced by `fetch --prune`, `reset --hard`,
 and `clean -fd`; any non-zero command blocks the sync before symlink creation.
 Disabled repos are never cloned, pulled, or force-refreshed.
+A `--skill` run pulls only the selected repos that already provide a selected
+skill locally; if a selected skill is in no local checkout yet, every selected
+repo is pulled as before. `--no-pull` (on `sync` and `switch`) skips pulls and
+force-refreshes for that run while still cloning missing repos.
 
 Sync output ends with a concise summary of repo actions, destination actions,
 and final status (`applied`, `dry-run`, or `blocked`). Terminal output colors

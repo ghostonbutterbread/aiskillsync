@@ -17,6 +17,20 @@ class IndentlessSequenceTests(unittest.TestCase):
                 restored = config_from_mapping(parse_simple_yaml(config_to_text(config)), config.path)
                 self.assertEqual(restored, config)
 
+    def test_roundtrip_profile_set_with_empty_destination_list(self) -> None:
+        raw = {
+            "bridges": [{"name": "synthetic", "path": "/synthetic/checkout"}],
+            "ai_skill_paths": {"codex": "/synthetic/dest"},
+            "profile_sets": {
+                "main": {"destinations": ["codex"], "sources": [{"bridge": "synthetic"}]},
+                "spare": {"destinations": [], "sources": [{"bridge": "synthetic"}]},
+            },
+        }
+        config = config_from_mapping(raw, Path("/synthetic/config.yaml"))
+        text = config_to_text(config)
+        self.assertIn("    destinations: []", text)
+        self.assertEqual(config_from_mapping(parse_simple_yaml(text), config.path), config)
+
     def test_legacy_config_roundtrips_tabs_and_quoted_backslashes(self) -> None:
         raw = {"repo_dir": r" /opt/team\tools' ",
                "bridges": [{"name": "team\tbridge", "path": "/tmp/repo"}],

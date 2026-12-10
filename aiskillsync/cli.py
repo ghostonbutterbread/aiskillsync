@@ -45,14 +45,17 @@ from .discovery import (
 from .lanes import effective_config, load_active_lanes, resolve_switch, save_active_lane
 from .windows_mount import is_windows_destination
 from .sync import (
+    ADOPTION_RECEIPT_NAME,
     SyncAction,
     SyncPlan,
     add_profile_manifest_prunes,
     apply_prune_actions,
     apply_sync_plan,
     build_sync_plan,
+    git_checkout_state,
     make_backup_root,
     materialize_repositories_for_sync,
+    missing_include_error,
     remove_pruned_profile_manifest_records,
     select_bridge_configs,
     update_profile_projection_manifest,
@@ -202,6 +205,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     sync_parser.add_argument(
+        "--no-pull",
+        action="store_true",
+        help=(
+            "do not pull or force-refresh existing repo checkouts this run, even when "
+            "pull_before_sync is enabled; missing repos may still be cloned. Without it, "
+            "a --skill run pulls only the repos that provide the selected skills"
+        ),
+    )
+    sync_parser.add_argument(
         "-v",
         "--verbose",
         action="count",
@@ -233,6 +245,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--dest", action="append", default=[], help="destination name to switch; repeat for multiple destinations"
     )
     switch_parser.add_argument("--dry-run", action="store_true", help="preview the lane switch without changes")
+    switch_parser.add_argument(
+        "--no-pull", action="store_true", help="do not pull existing repo checkouts this run"
+    )
     switch_parser.add_argument("-v", "--verbose", action="count", default=0, help="increase sync output detail")
     switch_parser.set_defaults(func=cmd_switch)
 
@@ -524,7 +539,13 @@ def cmd_doctor(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     _print_bridge_name_checks(report.duplicate_bridge_names, stdout)
     _print_destination_checks(config, report.missing_default_destinations, stdout)
     _print_bridge_checks(report.bridge_discoveries, stdout)
+    _print_bridge_git_state(report.bridge_discoveries, stdout)
     _print_skill_conflicts(report.duplicate_skill_names, stdout)
+    if config.profile_sets:
+        for error in report.profile_selector_errors:
+            print(f"FAIL {error}", file=stdout)
+        if not report.profile_selector_errors:
+            print("OK profile_sets selectors match discovered categories and skills", file=stdout)
     _print_destination_classification(config, report.bridge_discoveries, stdout)
     return 1 if report.has_errors else 0
 
@@ -688,8 +709,11 @@ def cmd_switch(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         overwrite_local_copies=False,
         dry_run=args.dry_run,
         apply=False,
+        no_pull=args.no_pull,
         verbose=args.verbose,
         lane_overrides={group: lane},
+        # Links into the outgoing lane are ours: repoint them, do not back them up.
+        managed_link_roots=(old_bridge.skills_dir,),
         skills_only=True,
         switch_profiles=tuple(profile.name for profile in switch_profiles) if switch_profiles is not None else None,
     )
@@ -708,6 +732,7 @@ def cmd_switch(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             print(f"aiskillsync: could not persist active lane; restoring prior skill links: {exc}", file=stderr)
             rollback_args = argparse.Namespace(**vars(sync_args))
             rollback_args.lane_overrides = {}
+            rollback_args.managed_link_roots = (new_bridge.skills_dir,)
             rollback_result = 0 if switch_profiles == () else cmd_sync(rollback_args, stdout, stderr)
             if group == configured.bbh_launcher_lane_group:
                 try:
@@ -793,6 +818,8 @@ def _lane_stale_links(
 def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     configured = _load_config(args)
     config = effective_config(configured, getattr(args, "lane_overrides", None))
+    if getattr(args, "no_pull", False):
+        config = replace(config, sync=replace(config.sync, pull_before_sync=False))
     if config.sync.mode != "symlink":
         print(
             f"aiskillsync: unsupported sync.mode {config.sync.mode!r}; only 'symlink' is supported",
@@ -833,12 +860,14 @@ def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     ))
     if "all" not in request.repo_selectors:
         request = replace(request, repo_selectors=tuple(dict.fromkeys((*request.repo_selectors, *agent_sources))))
+    pull_bridges = _focused_pull_bridges(request.config, request.repo_selectors, tuple(args.skill))
     repo_preflight = _sync_repo_preflight(
         request.config,
         request.repo_selectors,
         dry_run=dry_run,
         stdin=sys.stdin,
         stdout=stdout,
+        pull_bridges=pull_bridges,
     )
     materialization = materialize_repositories_for_sync(
         request.config,
@@ -847,6 +876,7 @@ def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         force_repo_refresh=args.overwrite_local_copies,
         skip_clone_bridges=frozenset(repo_preflight.skip_clone_bridges),
         skip_pull_bridges=frozenset(repo_preflight.skip_pull_bridges),
+        pull_bridges=pull_bridges,
     )
     agent_only = bool(sync_agents and agent_profiles and (
         (config.profile_sets and not any(name in config.ai_skill_paths for profile in config.profile_sets
@@ -897,7 +927,7 @@ def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
     # inside the skill source. Compare both the future entry and its current
     # resolved target, so already-projected links and aliased parents are safe.
     projected_skills = tuple(action for action in plan.actions
-                             if action.action in {"link", "adopt", "skip", "copy-create", "copy-refresh", "copy-migrate"})
+                             if action.action in {"link", "adopt", "repoint", "skip", "copy-create", "copy-refresh", "copy-migrate"})
     for agent_plan in agent_plans:
         for agent_action in agent_plan.actions:
             root = agent_action.path.parent.resolve(strict=False)
@@ -991,6 +1021,7 @@ def cmd_sync(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 print(f"  {item}", file=stdout)
     if linked and plan.backup_root is not None and plan.adoptions:
         print(f"Backups written to: {plan.backup_root}", file=stdout)
+        print(f"Adoption receipt: {plan.backup_root / ADOPTION_RECEIPT_NAME}", file=stdout)
     if not result.created and not result.pruned:
         print("No symlinks needed" if not any(a.status.key == "managed-copy" for a in plan.actions)
               else "No managed copies needed", file=stdout)
@@ -1299,10 +1330,20 @@ def _build_sync_requests_plan(
             skipped_missing_repos=skipped_missing_repos,
             backup_root=backup_root,
             profile_name=request.profile_name,
+            report_missing_includes=len(requests) == 1,
+            managed_link_roots=tuple(getattr(args, "managed_link_roots", ())),
         )
         for index, request in enumerate(requests)
     )
-    if not args.skill and not denylist:
+    # Across several profiles a selected skill only has to exist in one of them.
+    missing_everywhere = (
+        frozenset.intersection(*(frozenset(plan.missing_include_skills) for plan in plans))
+        if len(plans) > 1
+        else frozenset()
+    )
+    # A --repo narrowed profile is a partial projection, like --skill; it must
+    # not prune the profile's records for sources it left out.
+    if not args.skill and not args.repo and not denylist:
         plans = tuple(
             add_profile_manifest_prunes(plan, request.config.path)
             for plan, request in zip(plans, requests)
@@ -1316,7 +1357,10 @@ def _build_sync_requests_plan(
         ),
         actions=tuple(action for plan in plans for action in plan.actions),
         notices=tuple(notice for plan in plans for notice in plan.notices),
-        errors=tuple(error for plan in plans for error in plan.errors),
+        errors=(
+            *(error for plan in plans for error in plan.errors),
+            *((missing_include_error(missing_everywhere),) if missing_everywhere else ()),
+        ),
         backup_root=backup_root,
         duplicate_skills={name: skills for plan in plans for name, skills in plan.duplicate_skills.items()},
     )
@@ -1325,12 +1369,12 @@ def _build_sync_requests_plan(
 def _resolve_sync_request(config: Config, args: argparse.Namespace) -> SyncRequest:
     profile_name = getattr(args, "profile", None)
     if profile_name:
-        if args.terms or args.repo or args.dest:
+        if args.terms or args.dest:
             return SyncRequest(
                 config=config,
                 repo_selectors=(),
                 destinations=(),
-                errors=("--profile cannot be combined with destinations or repo selectors",),
+                errors=("--profile cannot be combined with destinations; use --repo to narrow it to its sources",),
             )
         profile = next((item for item in config.profile_sets if item.name == profile_name), None)
         if profile is None:
@@ -1340,7 +1384,22 @@ def _resolve_sync_request(config: Config, args: argparse.Namespace) -> SyncReque
                 destinations=(),
                 errors=(f"unknown profile: {profile_name}",),
             )
-        return _profile_sync_request(config, profile)
+        request = _profile_sync_request(config, profile)
+        if not args.repo:
+            return request
+        sources = tuple(source.bridge for source in profile.sources)
+        outside = [repo for repo in args.repo if repo not in sources]
+        if outside:
+            return SyncRequest(
+                config=config,
+                repo_selectors=(),
+                destinations=(),
+                errors=(
+                    f"--repo with --profile {profile_name} must name its sources ({', '.join(sources)}); "
+                    f"not a source: {', '.join(outside)}",
+                ),
+            )
+        return replace(request, repo_selectors=tuple(name for name in sources if name in args.repo))
 
     terms = tuple(args.terms)
     repo_options = tuple(args.repo)
@@ -1372,6 +1431,34 @@ def _resolve_sync_request(config: Config, args: argparse.Namespace) -> SyncReque
     return _with_adhoc_repositories(config, repo_selectors, ())
 
 
+def _focused_pull_bridges(
+    config: Config, selectors: tuple[str, ...], skills: tuple[str, ...]
+) -> frozenset[str] | None:
+    """Selected bridges a --skill run should pull: those providing a selected skill.
+
+    None means pull every selected bridge, as an unfocused sync does. That is
+    also the answer when a selected skill is in no local checkout yet, because
+    it may exist only upstream.
+    """
+
+    if not skills:
+        return None
+    selected, errors = select_bridge_configs(config.bridges, selectors)
+    if errors:
+        return None
+    selected_names = {bridge.name for bridge in selected}
+    providers: dict[str, set[str]] = {}
+    for discovery in discover_bridges(config):
+        if discovery.bridge.name not in selected_names:
+            continue
+        for skill in discovery.skills:
+            if skill.name in skills:
+                providers.setdefault(skill.name, set()).add(discovery.bridge.name)
+    if set(skills) - set(providers):
+        return None
+    return frozenset(name for names in providers.values() for name in names)
+
+
 def _sync_repo_preflight(
     config: Config,
     selectors: tuple[str, ...],
@@ -1379,6 +1466,7 @@ def _sync_repo_preflight(
     dry_run: bool,
     stdin: TextIO,
     stdout: TextIO,
+    pull_bridges: frozenset[str] | None = None,
 ) -> SyncRepoPreflight:
     if dry_run:
         return SyncRepoPreflight()
@@ -1397,7 +1485,7 @@ def _sync_repo_preflight(
             continue
 
         action = _repo_git_sync_action(config, bridge)
-        if action is None:
+        if action is None or (action == "pull" and pull_bridges is not None and bridge.name not in pull_bridges):
             continue
 
         auth_url = _repo_auth_url(bridge, action)
@@ -2201,7 +2289,18 @@ def _print_destination_checks(
     if missing_default_destinations:
         print(
             "FAIL sync.default_destinations configured: "
-            + ", ".join(missing_default_destinations),
+            + ", ".join(missing_default_destinations)
+            + " (not in ai_skill_paths; list configured destinations or set"
+            " 'default_destinations: []')",
+            file=stdout,
+        )
+    elif not config.sync.default_destinations and not config.profile_sets:
+        # Profile sets reject a bare sync anyway; without them it would fail
+        # with "no destinations selected".
+        print(
+            "WARN sync.default_destinations is empty: a bare `sync` or `sync all` selects no "
+            "destination; name one (`sync <destination>`), pass --dest, or configure "
+            "default_destinations",
             file=stdout,
         )
     else:
@@ -2269,6 +2368,45 @@ def _print_bridge_checks(discoveries: tuple[BridgeDiscovery, ...], stdout: TextI
             print(f"FAIL {prefix} skill dir missing SKILL.md: {missing}", file=stdout)
         if discovery.exists and not discovery.missing_skill_md:
             print(f"OK {prefix} discovered skill dirs have SKILL.md", file=stdout)
+
+
+def _print_bridge_git_state(discoveries: tuple[BridgeDiscovery, ...], stdout: TextIO) -> None:
+    """WARN when an enabled source checkout would project unreviewed or stale skills."""
+
+    for discovery in discoveries:
+        bridge = discovery.bridge
+        if not bridge.enabled or not discovery.root_is_dir:
+            continue
+        state = git_checkout_state(bridge.path)
+        if state is None:
+            continue
+        prefix = f"repo {bridge.name}:"
+        if state.error is not None:
+            print(f"WARN {prefix} could not read git state: {state.error}", file=stdout)
+            continue
+        problems = False
+        if state.branch is None:
+            problems = True
+            print(f"WARN {prefix} detached HEAD; pulls cannot fast-forward it", file=stdout)
+        if state.dirty_paths:
+            problems = True
+            print(
+                f"WARN {prefix} {state.dirty_paths} uncommitted path(s); projected skills may "
+                "include unreviewed edits and pull --ff-only may fail",
+                file=stdout,
+            )
+        if state.behind:
+            problems = True
+            print(
+                f"WARN {prefix} {state.behind} commit(s) behind {state.upstream} as of the last fetch",
+                file=stdout,
+            )
+        if state.ahead:
+            problems = True
+            print(f"WARN {prefix} {state.ahead} unpushed commit(s) ahead of {state.upstream}", file=stdout)
+        if not problems:
+            tracking = f"level with {state.upstream} as of the last fetch" if state.upstream else "no upstream"
+            print(f"OK {prefix} git checkout clean on {state.branch} ({tracking})", file=stdout)
 
 
 def _print_skill_conflicts(
@@ -2449,6 +2587,9 @@ def _format_sync_action(
     elif action.action == "adopt":
         verb = "ADOPT"
         color = "blue" if dry_run else "green"
+    elif action.action == "repoint":
+        verb = "REPOINT"
+        color = "blue" if dry_run else "green"
     elif action.action == "prune":
         verb = "PRUNE"
         color = "blue" if dry_run else "green"
@@ -2520,7 +2661,7 @@ def _repo_summary_counts(plan: SyncPlan) -> dict[str, int]:
 def _destination_summary_counts(plan: SyncPlan) -> dict[str, int]:
     errors = sum(1 for error in plan.errors if _is_destination_error(error))
     return {
-        "linked": len(plan.links),
+        "linked": len(plan.links) + len(plan.repoints),
         "adopted": len(plan.adoptions),
         "pruned": len(plan.prunes) + sum(action.action == "copy-prune" for action in plan.copies),
         "skipped": len(plan.skips),

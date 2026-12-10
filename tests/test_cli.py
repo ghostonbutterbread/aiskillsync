@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from aiskillsync import cli as cli_module
 from aiskillsync.config import DEFAULT_CONFIG_TEXT, load_config, parse_simple_yaml
+from aiskillsync.sync import tree_digest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1445,6 +1447,174 @@ sync:
         self.assertIn("SKIP repo disabled-bridge: disabled", result.stdout)
         self.assertIn("disabled skill dirs missing SKILL.md", result.stdout)
 
+    def test_doctor_accepts_profile_only_config_without_default_destinations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bridge = base / "bridge"
+            dest = base / "isolated"
+            self.write_skill(bridge / "skills", "alpha")
+            dest.mkdir()
+            config = base / "config.yaml"
+            config.write_text(
+                f"""bridges:
+  - name: local-bridge
+    path: {bridge}
+    skills_path: skills
+
+ai_skill_paths:
+  isolated: {dest}
+
+profile_sets:
+  only:
+    destination: isolated
+    sources:
+      - bridge: local-bridge
+""",
+                encoding="utf-8",
+            )
+
+            result = self.run_cli("--config", str(config), "doctor")
+            loaded = load_config(config)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("OK sync.default_destinations configured", result.stdout)
+        self.assertEqual(loaded.sync.default_destinations, ())
+
+    def test_implicit_default_destinations_keep_configured_stock_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = base / "config.yaml"
+            config.write_text(
+                f"""ai_skill_paths:
+  claude: {base / "claude"}
+  codex: {base / "codex"}
+  ghost: {base / "ghost"}
+""",
+                encoding="utf-8",
+            )
+            self.assertEqual(load_config(config).sync.default_destinations, ("codex", "claude"))
+
+    def test_doctor_warns_when_bare_sync_has_no_default_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bridge = base / "bridge"
+            dest = base / "isolated"
+            self.write_skill(bridge / "skills", "alpha")
+            dest.mkdir()
+            config = base / "config.yaml"
+            config.write_text(
+                f"bridges:\n  - name: local\n    path: {bridge}\n\nai_skill_paths:\n  isolated: {dest}\n",
+                encoding="utf-8",
+            )
+
+            doctor = self.run_cli("--config", str(config), "doctor")
+            bare_sync = self.run_cli("--config", str(config), "sync", "--dry-run")
+
+        self.assertEqual(doctor.returncode, 0, doctor.stdout)
+        self.assertIn("WARN sync.default_destinations is empty: a bare `sync`", doctor.stdout)
+        self.assertNotIn("OK sync.default_destinations configured", doctor.stdout)
+        self.assertIn("no destinations selected", bare_sync.stdout)
+
+    def test_doctor_explains_explicit_unknown_default_destinations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dest = base / "isolated"
+            dest.mkdir()
+            config = base / "config.yaml"
+            config.write_text(
+                f"""ai_skill_paths:
+  isolated: {dest}
+
+sync:
+  default_destinations:
+    - codex
+""",
+                encoding="utf-8",
+            )
+
+            result = self.run_cli("--config", str(config), "doctor")
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("FAIL sync.default_destinations configured: codex", result.stdout)
+        self.assertIn("default_destinations: []", result.stdout)
+
+    def test_doctor_reports_dirty_behind_ahead_and_detached_sources(self) -> None:
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-c", "user.email=t@example.test", "-c", "user.name=T", *args],
+                check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            origin = base / "origin"
+            self.write_skill(origin / "skills", "alpha")
+            git("init", "-q", "-b", "main", str(origin))
+            git("-C", str(origin), "add", ".")
+            git("-C", str(origin), "commit", "-qm", "one")
+            for name in ("clean", "dirty", "behind", "ahead", "detached"):
+                git("clone", "-q", str(origin), str(base / name))
+            (base / "dirty" / "skills" / "alpha" / "SKILL.md").write_text("edited", encoding="utf-8")
+            (origin / "skills" / "alpha" / "SKILL.md").write_text("upstream", encoding="utf-8")
+            git("-C", str(origin), "commit", "-qam", "two")
+            git("-C", str(base / "behind"), "fetch", "-q")
+            git("-C", str(base / "ahead"), "commit", "-q", "--allow-empty", "-m", "local")
+            git("-C", str(base / "detached"), "checkout", "-q", "--detach")
+            dest = base / "dest"
+            dest.mkdir()
+            config = base / "config.yaml"
+            bridges = "".join(
+                f"  - name: {name}\n    path: {base / name}\n    enabled: {'true' if name == 'clean' else 'false'}\n"
+                for name in ("clean", "dirty", "behind", "ahead", "detached")
+            )
+            config.write_text(f"bridges:\n{bridges}\nai_skill_paths:\n  codex: {dest}\n", encoding="utf-8")
+            clean = self.run_cli("--config", str(config), "doctor")
+            outputs = {}
+            for name in ("dirty", "behind", "ahead", "detached"):
+                config.write_text(
+                    f"bridges:\n  - name: {name}\n    path: {base / name}\n\nai_skill_paths:\n  codex: {dest}\n",
+                    encoding="utf-8",
+                )
+                outputs[name] = self.run_cli("--config", str(config), "doctor")
+
+        self.assertEqual(clean.returncode, 0, clean.stdout)
+        self.assertIn("OK repo clean: git checkout clean on main (level with origin/main", clean.stdout)
+        self.assertNotIn("WARN", clean.stdout)
+        expected = {
+            "dirty": "WARN repo dirty: 1 uncommitted path(s)",
+            "behind": "WARN repo behind: 1 commit(s) behind origin/main as of the last fetch",
+            "ahead": "WARN repo ahead: 1 unpushed commit(s) ahead of origin/main",
+            "detached": "WARN repo detached: detached HEAD",
+        }
+        for name, line in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(outputs[name].returncode, 0, outputs[name].stdout)
+                self.assertIn(line, outputs[name].stdout)
+
+    def test_doctor_reports_unreadable_git_state_not_a_clean_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "broken"
+            self.write_skill(repo / "skills", "alpha")
+            for args in (("init", "-q", "-b", "main", str(repo)), ("-C", str(repo), "add", "."),
+                         ("-c", "user.email=t@example.test", "-c", "user.name=T", "-C", str(repo),
+                          "commit", "-qm", "one")):
+                subprocess.run(["git", *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # A corrupt index still passes rev-parse, but `git status` fails.
+            (repo / ".git" / "index").write_text("garbage", encoding="utf-8")
+            dest = base / "dest"
+            dest.mkdir()
+            config = base / "config.yaml"
+            config.write_text(f"bridges:\n  - name: broken\n    path: {repo}\n\nai_skill_paths:\n  codex: {dest}\n",
+                              encoding="utf-8")
+
+            result = self.run_cli("--config", str(config), "doctor")
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("WARN repo broken: could not read git state: git status failed:", result.stdout)
+        self.assertNotIn("git checkout clean", result.stdout)
+        self.assertNotIn("detached HEAD", result.stdout)
+
     def test_sync_selects_bridge_by_name_and_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -2810,16 +2980,81 @@ sync:
             )
             link = codex / "legacy"
             target = link.resolve() if link.is_symlink() else None
-            backups = list((home / ".cache" / "aiskillsync-migration").glob("*/codex/legacy"))
+            backups = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/codex/legacy"))
             backup_note = backups[0] / "local-note.md" if backups else None
             backup_note_exists = backup_note is not None and backup_note.is_file()
+            receipt_path = backups[0].parent.parent / "receipt.json" if backups else None
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path else {}
+            backup_digest = tree_digest(backups[0]) if backups else None
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ADOPT codex:legacy", result.stdout)
         self.assertIn("Backups written to:", result.stdout)
+        self.assertIn(f"Adoption receipt: {receipt_path}", result.stdout)
         self.assertEqual(target, source.resolve())
         self.assertEqual(len(backups), 1)
         self.assertTrue(backup_note_exists)
+        [entry] = receipt["entries"]
+        self.assertEqual(entry["destination"], "codex")
+        self.assertEqual(entry["skill"], "legacy")
+        self.assertEqual(entry["former_path"], str(old))
+        self.assertEqual(entry["backup_path"], str(backups[0]))
+        self.assertEqual(entry["kind"], "directory")
+        self.assertEqual(entry["source_bridge"], "local")
+        self.assertEqual(entry["sha256"], backup_digest)
+        self.assertFalse(entry["identical_to_source"])
+
+    def test_tree_digest_tracks_contents_and_symlink_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            first = self.write_skill(base / "a", "skill", "same")
+            second = self.write_skill(base / "b", "skill", "same")
+            self.assertEqual(tree_digest(first), tree_digest(second))
+            (second / "extra.md").write_text("more", encoding="utf-8")
+            self.assertNotEqual(tree_digest(first), tree_digest(second))
+            (second / "extra.md").unlink()
+            (first / "link").symlink_to("SKILL.md")
+            (second / "link").symlink_to("other.md")
+            self.assertNotEqual(tree_digest(first), tree_digest(second))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 files")
+    def test_sync_adopt_records_unreadable_file_instead_of_aborting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            bridge = base / "bridge"
+            codex = base / "codex"
+            codex.mkdir()
+            self.write_skill(bridge / "skills", "legacy", "repo-owned")
+            old = codex / "legacy"
+            old.mkdir()
+            (old / "SKILL.md").write_text("legacy-copy", encoding="utf-8")
+            secret = old / "locked.md"
+            secret.write_text("no read", encoding="utf-8")
+            secret.chmod(0)
+            config = base / "config.yaml"
+            self.write_phase3_config(config, [("local", bridge)], {"codex": codex})
+
+            try:
+                result = self.run_cli("--config", str(config), "sync", "codex", "--repo", "local",
+                                      "--skill", "legacy", "--adopt", env={"HOME": str(home)})
+                receipts = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/receipt.json"))
+                receipt = json.loads(receipts[0].read_text(encoding="utf-8")) if receipts else {}
+                moved = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/codex/legacy/locked.md"))
+                linked = (codex / "legacy").is_symlink()
+            finally:
+                for path in (*home.rglob("locked.md"), secret):
+                    if path.exists():
+                        path.chmod(0o600)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(linked)
+        self.assertEqual(len(moved), 1)
+        [entry] = receipt["entries"]
+        self.assertEqual(entry["unreadable"], ["locked.md"])
+        self.assertEqual(entry["kind"], "directory")
+        self.assertFalse(entry["identical_to_source"])
 
     def test_sync_overwrite_alias_backs_up_existing_directory_and_links(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2850,7 +3085,7 @@ sync:
             )
             link = codex / "legacy"
             target = link.resolve() if link.is_symlink() else None
-            backups = list((home / ".cache" / "aiskillsync-migration").glob("*/codex/legacy"))
+            backups = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/codex/legacy"))
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ADOPT codex:legacy", result.stdout)
@@ -2891,7 +3126,7 @@ sync:
                     result = cli_module.cmd_sync(args, stdout, stderr)
             link = codex / "legacy"
             target = link.resolve() if link.is_symlink() else None
-            backups = list((home / ".cache" / "aiskillsync-migration").glob("*/codex/legacy"))
+            backups = list((home / ".local" / "state" / "aiskillsync" / "backups").glob("*/codex/legacy"))
 
         self.assertEqual(result, 0, stdout.getvalue() + stderr.getvalue())
         self.assertIn("Overwrite these destination entries after backup? [y/N]", stdout.getvalue())
@@ -2967,7 +3202,7 @@ sync:
             )
             old_is_dir = old.is_dir()
             old_is_link = old.is_symlink()
-            backups_root_exists = (home / ".cache" / "aiskillsync-migration").exists()
+            backups_root_exists = (home / ".local" / "state" / "aiskillsync" / "backups").exists()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PLAN backup root:", result.stdout)
@@ -3183,6 +3418,78 @@ sync:
         self.assertIn("ERROR repo local: git pull --ff-only failed with exit 7", result.stdout)
         self.assertIn(f"-C {bridge} pull --ff-only", log_text)
         self.assertFalse(created)
+
+    def _two_pulled_bridges(self, base: Path) -> tuple[Path, Path, Path, Path]:
+        alpha, beta, codex = base / "alpha", base / "beta", base / "codex"
+        codex.mkdir()
+        for bridge, skill in ((alpha, "xss"), (beta, "other")):
+            self.write_skill(bridge / "skills", skill)
+            (bridge / ".git").mkdir()
+        config = base / "config.yaml"
+        config.write_text(
+            f"""bridges:
+  - name: alpha
+    path: {alpha}
+    skills_path: skills
+  - name: beta
+    path: {beta}
+    skills_path: skills
+
+ai_skill_paths:
+  codex: {codex}
+
+sync:
+  pull_before_sync: true
+  clone_if_missing: false
+  default_destinations:
+    - codex
+""",
+            encoding="utf-8",
+        )
+        return config, alpha, beta, codex
+
+    def test_focused_skill_sync_pulls_only_repos_providing_the_skill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_git = self.write_fake_git(base)
+            log = base / "git.log"
+            config, alpha, beta, codex = self._two_pulled_bridges(base)
+            env = {"PATH": f"{fake_git}:{os.environ['PATH']}", "AISKILLSYNC_FAKE_GIT_LOG": str(log)}
+
+            result = self.run_cli("--config", str(config), "sync", "all", "--skill", "xss", env=env)
+            log_text = log.read_text(encoding="utf-8") if log.exists() else ""
+            linked = (codex / "xss").is_symlink()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"-C {alpha} pull --ff-only", log_text)
+        self.assertNotIn(f"-C {beta} pull", log_text)
+        self.assertIn("SKIP repo beta: not pulled; it provides none of the selected skills", result.stdout)
+        self.assertTrue(linked)
+
+    def test_focused_skill_sync_pulls_every_repo_when_skill_is_not_local(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config, alpha, beta, _codex = self._two_pulled_bridges(Path(tmp))
+
+            result = self.run_cli("--config", str(config), "sync", "all", "--skill", "upstream-only", "--dry-run")
+
+        self.assertIn(f"PLAN repo alpha: git -C {alpha} pull --ff-only", result.stdout)
+        self.assertIn(f"PLAN repo beta: git -C {beta} pull --ff-only", result.stdout)
+
+    def test_sync_no_pull_skips_every_pull_for_the_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_git = self.write_fake_git(base)
+            log = base / "git.log"
+            config, _alpha, _beta, codex = self._two_pulled_bridges(base)
+            env = {"PATH": f"{fake_git}:{os.environ['PATH']}", "AISKILLSYNC_FAKE_GIT_LOG": str(log)}
+
+            result = self.run_cli("--config", str(config), "sync", "all", "--no-pull", env=env)
+            log_text = log.read_text(encoding="utf-8") if log.exists() else ""
+            linked = sorted(path.name for path in codex.iterdir())
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("pull", log_text)
+        self.assertEqual(linked, ["other", "xss"])
 
     def test_sync_pull_before_sync_blocks_existing_non_git_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

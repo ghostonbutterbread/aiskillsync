@@ -790,6 +790,148 @@ profile_sets:
                     base / "config.yaml",
                 )
 
+    def _doctor_for_sources(self, base: Path, sources: list[dict]) -> tuple[int, str]:
+        categorized = base / "general"
+        for category, name in (("security/web", "xss"), ("core", "safe-fetch")):
+            skill = categorized / "skills" / category / name
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(name, encoding="utf-8")
+        flat = base / "flat" / "skills" / "plain"
+        flat.mkdir(parents=True)
+        (flat / "SKILL.md").write_text("plain", encoding="utf-8")
+        config = config_from_mapping(
+            {
+                "bridges": [
+                    {"name": "general", "path": str(categorized), "skill_layout": "categorized"},
+                    {"name": "flat", "path": str(base / "flat")},
+                ],
+                "ai_skill_paths": {"codex": str(base / "codex")},
+                "sync": {"default_destinations": []},
+                "profile_sets": {"codex": {"destination": "codex", "sources": sources}},
+            },
+            base / "config.yaml",
+        )
+        config.path.write_text(config_to_text(config), encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            exit_code = main(["--config", str(config.path), "doctor"])
+        return exit_code, output.getvalue()
+
+    def test_doctor_accepts_selectors_that_match_discovered_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exit_code, output = self._doctor_for_sources(
+                Path(tmp),
+                [
+                    {"bridge": "general", "include_categories": ["security"], "exclude_categories": ["security/web"]},
+                    {"bridge": "flat", "include_skills": ["plain"]},
+                ],
+            )
+
+        self.assertEqual(exit_code, 0, output)
+        self.assertIn("OK profile_sets selectors match discovered categories and skills", output)
+
+    def test_doctor_fails_selectors_that_sync_would_reject(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exit_code, output = self._doctor_for_sources(
+                Path(tmp),
+                [
+                    {
+                        "bridge": "general",
+                        "include_categories": ["security", "missing"],
+                        "exclude_categories": ["gone"],
+                        "include_skills": ["absent"],
+                    },
+                    {"bridge": "flat", "include_categories": ["core"]},
+                ],
+            )
+
+        self.assertEqual(exit_code, 1, output)
+        self.assertIn("FAIL profile codex source general: unknown category 'missing'", output)
+        self.assertIn("FAIL profile codex source general: unknown category 'gone'", output)
+        self.assertIn("FAIL profile codex source general: selected skills not found: absent", output)
+        self.assertIn("FAIL profile codex source flat: categories can only be selected from a categorized bridge", output)
+        self.assertNotIn("'security'", output)
+
+    def _two_profile_config(self, base: Path) -> Path:
+        for bridge, skills in (("bbh", ("xss", "recon")), ("gs", ("papercuts",))):
+            for name in skills:
+                skill = base / bridge / "skills" / name
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_text(name, encoding="utf-8")
+        for destination in ("codex", "claude"):
+            (base / destination).mkdir()
+        config = config_from_mapping(
+            {
+                "bridges": [{"name": "bbh", "path": str(base / "bbh")}, {"name": "gs", "path": str(base / "gs")}],
+                "ai_skill_paths": {"codex": str(base / "codex"), "claude": str(base / "claude")},
+                "sync": {"pull_before_sync": False, "default_destinations": []},
+                "profile_sets": {
+                    "security": {"destination": "codex", "sources": [{"bridge": "bbh"}, {"bridge": "gs"}]},
+                    "coding": {"destination": "claude", "sources": [{"bridge": "gs"}]},
+                },
+            },
+            base / "config.yaml",
+        )
+        config.path.write_text(config_to_text(config), encoding="utf-8")
+        return config.path
+
+    def _run(self, *argv: str) -> tuple[int, str]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            exit_code = main(list(argv))
+        return exit_code, output.getvalue()
+
+    def test_profile_sync_can_be_narrowed_to_one_of_its_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = str(self._two_profile_config(Path(tmp)))
+
+            focused = self._run("--config", config, "sync", "--profile", "security", "--repo", "gs",
+                                "--skill", "papercuts", "--dry-run")
+            outside = self._run("--config", config, "sync", "--profile", "coding", "--repo", "bbh", "--dry-run")
+
+        self.assertEqual(focused[0], 0, focused[1])
+        self.assertIn("Repos: gs", focused[1])
+        self.assertIn("LINK codex:papercuts", focused[1])
+        self.assertEqual(outside[0], 1, outside[1])
+        self.assertIn("--repo with --profile coding must name its sources (gs); not a source: bbh", outside[1])
+
+    def test_narrowed_profile_sync_keeps_links_from_other_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = str(self._two_profile_config(base))
+            self.assertEqual(self._run("--config", config, "sync", "all")[0], 0)
+            self.assertTrue((base / "codex" / "xss").is_symlink())
+
+            narrowed = self._run("--config", config, "sync", "--profile", "security", "--repo", "gs")
+            kept = (base / "codex" / "xss").is_symlink()
+
+        self.assertEqual(narrowed[0], 0, narrowed[1])
+        self.assertTrue(kept)
+
+    def test_sync_all_skill_only_needs_one_profile_to_provide_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = str(self._two_profile_config(Path(tmp)))
+
+            present = self._run("--config", config, "sync", "all", "--skill", "xss", "--dry-run")
+            absent = self._run("--config", config, "sync", "all", "--skill", "nope", "--dry-run")
+
+        self.assertEqual(present[0], 0, present[1])
+        self.assertIn("LINK codex:xss", present[1])
+        self.assertNotIn("not found", present[1])
+        self.assertEqual(absent[0], 1, absent[1])
+        self.assertEqual(absent[1].count("selected skill names not found in selected repos: nope"), 1)
+
+    def test_rejected_profile_selector_does_not_also_claim_skill_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = str(self._two_profile_config(Path(tmp)))
+
+            exit_code, output = self._run("--config", config, "sync", "codex", "--repo", "gs",
+                                          "--skill", "papercuts", "--dry-run")
+
+        self.assertEqual(exit_code, 1, output)
+        self.assertIn("profile_sets are active", output)
+        self.assertNotIn("not found", output)
+
 
 if __name__ == "__main__":
     unittest.main()

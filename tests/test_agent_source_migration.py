@@ -57,7 +57,7 @@ class AgentSourceMigrationTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), before)
         applied = subprocess.run(cmd, env=env, capture_output=True, text=True)
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
-        backups = list((self.root / 'home/.cache/aiskillsync-migration').glob('*/agents/omp/reviewer.md'))
+        backups = list((self.root / 'home/.local/state/aiskillsync/backups').glob('*/agents/omp/reviewer.md'))
         self.assertEqual([p.read_bytes() for p in backups], [before])
         self.assertEqual(subprocess.run(cmd, env=env, capture_output=True).returncode, 0)
 

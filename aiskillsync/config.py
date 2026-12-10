@@ -514,7 +514,12 @@ def config_from_mapping(raw: Any, path: Path) -> Config:
         sync_raw = {}
     if not isinstance(sync_raw, dict):
         raise ConfigError("sync must be a mapping")
-    default_destinations_raw = sync_raw.get("default_destinations", ("codex", "claude"))
+    if "default_destinations" in sync_raw:
+        default_destinations_raw = sync_raw["default_destinations"]
+    else:
+        # The implicit default names only the stock destinations this config
+        # defines, so a profile-only or renamed-destination config is valid.
+        default_destinations_raw = tuple(name for name in ("codex", "claude") if name in destinations)
     if not isinstance(default_destinations_raw, (list, tuple)) or not all(
         isinstance(item, str) and item for item in default_destinations_raw
     ):
@@ -658,9 +663,13 @@ def config_to_text(config: Config) -> str:
         lines.extend(("", "profile_sets:"))
         for profile in config.profile_sets:
             lines.append(f"  {profile.name}:")
-            lines.append("    destinations:")
-            for destination in profile.destinations:
-                lines.append(f"      - {_format_scalar(destination)}")
+            if profile.destinations:
+                lines.append("    destinations:")
+                for destination in profile.destinations:
+                    lines.append(f"      - {_format_scalar(destination)}")
+            else:
+                # A bare "destinations:" re-parses as null, which is not a list.
+                lines.append("    destinations: []")
             lines.append("    sources:")
             for source in profile.sources:
                 lines.append(f"      - bridge: {_format_scalar(source.bridge)}")

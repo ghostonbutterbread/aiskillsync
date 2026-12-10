@@ -2,24 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import subprocess
 import shutil
 import json
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import urlparse
 
 from .config import BridgeConfig, Config, atomic_write_text
-from . import managed_copies
+from . import __version__, managed_copies
 from .windows_mount import is_windows_destination
 from .discovery import (
     BridgeDiscovery,
     DestinationStatus,
     Skill,
+    category_matches,
     classify_destination,
     discover_bridges,
     duplicate_skill_names,
@@ -56,6 +60,7 @@ class SyncPlan:
     backup_root: Path | None = None
     duplicate_skills: dict[str, tuple[Skill, ...]] = field(default_factory=dict)
     profile_name: str | None = None
+    missing_include_skills: tuple[str, ...] = ()
 
     @property
     def has_blockers(self) -> bool:
@@ -72,6 +77,10 @@ class SyncPlan:
     @property
     def adoptions(self) -> tuple[SyncAction, ...]:
         return tuple(action for action in self.actions if action.action == "adopt")
+
+    @property
+    def repoints(self) -> tuple[SyncAction, ...]:
+        return tuple(action for action in self.actions if action.action == "repoint")
 
     @property
     def prunes(self) -> tuple[SyncAction, ...]:
@@ -125,8 +134,13 @@ def materialize_repositories_for_sync(
     skip_clone_bridges: frozenset[str] = frozenset(),
     skip_pull_bridges: frozenset[str] = frozenset(),
     report_skill_changes: bool = True,
+    pull_bridges: frozenset[str] | None = None,
 ) -> RepositoryMaterialization:
-    """Clone or update selected enabled repos for sync only."""
+    """Clone or update selected enabled repos for sync only.
+
+    ``pull_bridges`` limits pulls to the named bridges (a focused --skill run);
+    other selected bridges are still cloned when missing but not pulled.
+    """
 
     selected, selection_errors = select_bridge_configs(config.bridges, selectors)
     if selection_errors:
@@ -151,6 +165,7 @@ def materialize_repositories_for_sync(
                 skip_clone=bridge.name in skip_clone_bridges,
                 skip_pull=bridge.name in skip_pull_bridges,
                 report_skill_changes=report_skill_changes,
+                focused_out=pull_bridges is not None and bridge.name not in pull_bridges,
             )
             for bridge in group
         )
@@ -183,6 +198,7 @@ def _materialize_bridge(
     skip_clone: bool,
     skip_pull: bool,
     report_skill_changes: bool,
+    focused_out: bool = False,
 ) -> RepositoryMaterialization:
     if not bridge.enabled:
         return RepositoryMaterialization()
@@ -207,6 +223,10 @@ def _materialize_bridge(
             return RepositoryMaterialization(errors=(branch_error,))
     if not config.sync.pull_before_sync:
         return RepositoryMaterialization()
+    if focused_out:
+        return RepositoryMaterialization(
+            notices=(f"SKIP repo {bridge.name}: not pulled; it provides none of the selected skills",)
+        )
     if skip_pull:
         return RepositoryMaterialization(
             notices=(f"SKIP repo {bridge.name}: pull skipped because GitHub auth was not confirmed",)
@@ -254,8 +274,19 @@ def build_sync_plan(
     skipped_missing_repos: tuple[str, ...] = (),
     backup_root: Path | None = None,
     profile_name: str | None = None,
+    report_missing_includes: bool = True,
+    managed_link_roots: tuple[Path, ...] = (),
 ) -> SyncPlan:
-    """Build a sync plan without mutating local repos or destination paths."""
+    """Build a sync plan without mutating local repos or destination paths.
+
+    With ``report_missing_includes`` false, selected skill names this plan's
+    repos lack are left in ``missing_include_skills`` for the caller to judge,
+    as a multi-profile sync does across all its profiles.
+
+    A symlink resolving under one of ``managed_link_roots`` (the outgoing lane
+    of a switch) is aiskillsync's own link, so it is repointed in place
+    without a backup instead of being adopted.
+    """
 
     discoveries = discover_bridges(config)
     selected, selection_errors = select_bridges(discoveries, selectors)
@@ -314,10 +345,7 @@ def build_sync_plan(
             categories = ()
         available_categories = {skill.category for skill in discovery.skills}
         for category in (*categories, *excluded_categories):
-            if not any(
-                available == category or available.startswith(f"{category}/")
-                for available in available_categories
-            ):
+            if not any(category_matches(available, category) for available in available_categories):
                 errors.append(
                     f"unknown category {category!r} for categorized bridge {bridge.name}"
                 )
@@ -354,18 +382,18 @@ def build_sync_plan(
         )
 
     selected_names = {skill.name for skill in selected_skills}
-    missing_includes = include_skill_names - selected_names
+    # With no repo selected, another error already says why; a "not found"
+    # on top of it only misleads.
+    missing_includes = include_skill_names - selected_names if selected else set()
     if missing_includes:
         if skipped_missing_repo_names and not selected_skills:
             notices.append(
                 "SKIP selected skill lookup because repo sync was skipped: "
                 + ", ".join(sorted(missing_includes))
             )
-        else:
-            errors.append(
-                "selected skill names not found in selected repos: "
-                + ", ".join(sorted(missing_includes))
-            )
+            missing_includes = set()
+        elif report_missing_includes:
+            errors.append(missing_include_error(missing_includes))
     if exclude_skill_names:
         notices.append(
             "SKIP migration denylist: " + ", ".join(sorted(exclude_skill_names))
@@ -401,10 +429,20 @@ def build_sync_plan(
                 if managed_copies.record_path(config.path, status.path).exists():
                     errors.append(f"managed copy at {status.path}; remove it and its ownership record explicitly before changing projection mode")
                     continue
+                managed_root = (
+                    _managed_link_root(status.path, managed_link_roots)
+                    if status.key == "unexpected-symlink"
+                    else None
+                )
                 if status.key == "already-linked":
                     action = "skip"
                 elif status.key in MUTABLE_STATUSES:
                     action = "link"
+                elif managed_root is not None:
+                    action = "repoint"
+                    status = DestinationStatus(
+                        key=status.key, label="link into the outgoing lane", path=status.path, detail=status.detail
+                    )
                 elif status.key in CONFLICT_STATUSES and adopt:
                     action = "adopt"
                 elif status.key in CONFLICT_STATUSES:
@@ -419,6 +457,7 @@ def build_sync_plan(
                         status=status,
                         action=action,
                         profile_name=profile_name,
+                        managed_source_root=managed_root,
                     )
                 )
             if not include_skill_names and not exclude_skill_names:
@@ -440,7 +479,35 @@ def build_sync_plan(
         backup_root=backup_root,
         duplicate_skills=duplicate_skills,
         profile_name=profile_name,
+        missing_include_skills=tuple(sorted(missing_includes)),
     )
+
+
+def _replace_symlink(path: Path, target: Path) -> None:
+    """Repoint a symlink atomically: build a sibling link, then rename it over.
+
+    The entry never disappears, so a reader sees the old target or the new one.
+    """
+    temporary = Path(tempfile.mktemp(prefix=f".{path.name}.", dir=path.parent))
+    try:
+        temporary.symlink_to(target, target_is_directory=True)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _managed_link_root(path: Path, roots: tuple[Path, ...]) -> Path | None:
+    if not path.is_symlink():
+        return None
+    target = _canonical_path(path)
+    for root in roots:
+        if _is_relative_to(target, _canonical_path(root)):
+            return root
+    return None
+
+
+def missing_include_error(names: set[str] | frozenset[str]) -> str:
+    return "selected skill names not found in selected repos: " + ", ".join(sorted(names))
 
 
 def _plan_copy(config_path: Path, dest_name: str, root: Path, skill: Skill,
@@ -616,7 +683,7 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
     created: list[str] = []
     pruned: list[str] = []
     seen_action_paths: dict[Path, SyncAction] = {}
-    for action in (*plan.links, *plan.adoptions, *plan.prunes, *plan.copies):
+    for action in (*plan.links, *plan.adoptions, *plan.repoints, *plan.prunes, *plan.copies):
         action_path = _destination_action_path(action.status.path)
         previous = seen_action_paths.get(action_path)
         if previous is not None:
@@ -627,7 +694,8 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
             )
         seen_action_paths[action_path] = action
     for dest_root in {
-        action.destination_root for action in (*plan.links, *plan.adoptions, *plan.prunes, *plan.copies)
+        action.destination_root
+        for action in (*plan.links, *plan.adoptions, *plan.repoints, *plan.prunes, *plan.copies)
     }:
         conflict = destination_root_conflict(dest_root)
         if conflict is not None:
@@ -652,6 +720,17 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
                 f"destination changed before prune: {action.destination}:{action.skill.name} "
                 f"is no longer a stale managed symlink"
             )
+    for action in plan.repoints:
+        assert action.managed_source_root is not None
+        if _managed_link_root(action.status.path, (action.managed_source_root,)) is None:
+            raise ValueError(
+                f"destination changed before repoint: {action.destination}:{action.skill.name} "
+                f"no longer links into {action.managed_source_root}"
+            )
+    # The receipt goes first: if a later step fails, it still says what was
+    # about to move and where its backup belongs.
+    if plan.adoptions:
+        write_adoption_receipt(plan)
     # Retire legacy link ownership before a copy may supersede or remove it.
     # A failed manifest write must block the corresponding filesystem mutation.
     for action in plan.actions:
@@ -668,6 +747,9 @@ def apply_sync_plan(plan: SyncPlan) -> ApplyResult:
     for action in plan.prunes:
         action.status.path.unlink()
         pruned.append(f"{action.destination}:{action.skill.name}")
+    for action in plan.repoints:
+        _replace_symlink(action.status.path, action.skill.path)
+        created.append(f"{action.destination}:{action.skill.name}")
     for action in plan.links:
         action.destination_root.mkdir(parents=True, exist_ok=True)
         action.status.path.symlink_to(action.skill.path, target_is_directory=True)
@@ -713,7 +795,7 @@ def add_profile_manifest_prunes(plan: SyncPlan, config_path: Path) -> SyncPlan:
     desired = {
         (_canonical_path(action.destination_root), action.skill.name)
         for action in plan.actions
-        if action.action in {"link", "skip", "adopt", "copy-create", "copy-refresh", "copy-migrate"}
+        if action.action in {"link", "skip", "adopt", "repoint", "copy-create", "copy-refresh", "copy-migrate"}
     }
     existing_paths = {_destination_action_path(action.status.path) for action in plan.prunes}
     stale_actions: list[SyncAction] = []
@@ -813,7 +895,7 @@ def update_profile_projection_manifest(plan: SyncPlan, config_path: Path) -> Non
             "source_root": str(_canonical_path(action.skill.bridge.skills_dir)),
         }
         for action in plan.actions
-        if action.action in {"link", "skip", "adopt"} and action.status.key != "managed-copy"
+        if action.action in {"link", "skip", "adopt", "repoint"} and action.status.key != "managed-copy"
     ]
     desired_keys = {(Path(record["destination_root"]), record["entry"]) for record in desired}
     retained = [
@@ -971,8 +1053,112 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
 
 
 def make_backup_root() -> Path:
+    """A fresh backup directory in durable per-user state, not a cache."""
+
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    return Path.home() / ".cache" / "aiskillsync-migration" / timestamp
+    return Path.home() / ".local" / "state" / "aiskillsync" / "backups" / timestamp
+
+
+ADOPTION_RECEIPT_NAME = "receipt.json"
+
+
+def tree_digest(path: Path, unreadable: list[str] | None = None) -> str:
+    """sha256 over a tree's relative names, entry kinds, and file bytes.
+
+    Symlinks are recorded by their link text and never followed, so a copy
+    and its source digest equally only when their contents match. A file or
+    directory that cannot be read is hashed as a marker and its relative path
+    ("." for the root) appended to ``unreadable`` instead of raising: a backup
+    can still move it, so the digest must not block the adoption.
+    """
+
+    digest = hashlib.sha256()
+
+    def mark_unreadable(name: bytes, relative: str) -> None:
+        digest.update(b"U " + name + b"\n")
+        if unreadable is not None:
+            unreadable.append(relative or ".")
+
+    def add(entry: Path, relative: str) -> None:
+        name = relative.encode("utf-8", "surrogateescape")
+        if entry.is_symlink():
+            digest.update(b"L " + name + b" " + os.fsencode(os.readlink(entry)) + b"\n")
+        elif entry.is_dir():
+            try:
+                children = sorted(entry.iterdir(), key=lambda item: item.name)
+            except OSError:
+                mark_unreadable(name, relative)
+                return
+            digest.update(b"D " + name + b"\n")
+            for child in children:
+                add(child, f"{relative}/{child.name}" if relative else child.name)
+        elif entry.is_file():
+            file_digest = hashlib.sha256()
+            try:
+                with entry.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1 << 20), b""):
+                        file_digest.update(chunk)
+            except OSError:
+                mark_unreadable(name, relative)
+                return
+            digest.update(b"F " + name + b" " + file_digest.hexdigest().encode() + b"\n")
+        else:
+            # Sockets and FIFOs: record presence only; reading could block.
+            digest.update(b"O " + name + b"\n")
+
+    add(path, "")
+    return digest.hexdigest()
+
+
+def _adoption_receipt_entry(plan: SyncPlan, action: SyncAction) -> dict[str, Any]:
+    former = action.status.path
+    source_unreadable: list[str] = []
+    source_digest = tree_digest(action.skill.path, source_unreadable)
+    entry: dict[str, Any] = {
+        "destination": action.destination,
+        "skill": action.skill.name,
+        "former_path": str(former),
+        "backup_path": str(_backup_path(plan.backup_root, action)),
+        "source_bridge": action.skill.bridge.name,
+        "source_path": str(action.skill.path),
+        "source_sha256": source_digest,
+        "profile": action.profile_name,
+    }
+    if former.is_symlink():
+        entry.update(kind="symlink", symlink_target=os.readlink(former), sha256=None,
+                     unreadable=[], identical_to_source=False)
+    else:
+        unreadable: list[str] = []
+        former_digest = tree_digest(former, unreadable)
+        entry.update(
+            kind="directory" if former.is_dir() else "file",
+            symlink_target=None,
+            sha256=former_digest,
+            # Paths the digest could not read; the copy is still backed up whole.
+            unreadable=unreadable,
+            # Identity is only claimed when both sides were read in full.
+            identical_to_source=(former.is_dir() and former_digest == source_digest
+                                 and not unreadable and not source_unreadable),
+        )
+    return entry
+
+
+def write_adoption_receipt(plan: SyncPlan) -> Path:
+    """Record what each adoption will move, written before anything is moved."""
+
+    assert plan.backup_root is not None
+    receipt = {
+        "version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "aiskillsync_version": __version__,
+        "backup_root": str(plan.backup_root),
+        "entries": [_adoption_receipt_entry(plan, action) for action in plan.adoptions],
+    }
+    path = plan.backup_root / ADOPTION_RECEIPT_NAME
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"adoption receipt already exists: {path}")
+    atomic_write_text(path, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    return path
 
 
 def _backup_path(backup_root: Path | None, action: SyncAction) -> Path:
@@ -1205,6 +1391,72 @@ def _git_revision(path: Path) -> str | None:
         return None
     revision = result.stdout.strip()
     return revision or None
+
+
+@dataclass(frozen=True)
+class GitCheckoutState:
+    branch: str | None
+    dirty_paths: int
+    upstream: str | None = None
+    ahead: int = 0
+    behind: int = 0
+    error: str | None = None
+
+
+def _git_run(path: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            # Read-only: never take the index lock in a checkout others may use.
+            ["git", "--no-optional-locks", "-C", str(path), *args],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError:
+        return None
+
+
+def _git_failure(args: str, result: subprocess.CompletedProcess[str] | None) -> GitCheckoutState:
+    detail = "could not run git" if result is None else (result.stderr.strip().splitlines() or [f"exit {result.returncode}"])[0]
+    return GitCheckoutState(branch=None, dirty_paths=0, error=f"git {args} failed: {detail}")
+
+
+def git_checkout_state(path: Path) -> GitCheckoutState | None:
+    """Local-only git state of a source checkout; never fetches.
+
+    Ahead/behind compare against the upstream tracking ref as of the last
+    fetch. None when ``path`` is not a git checkout root. A git failure is
+    returned in ``error`` so it is never mistaken for a clean tree or a
+    detached HEAD.
+    """
+
+    if not _is_git_repo_root(path):
+        return None
+    status = _git_run(path, "status", "--porcelain")
+    if status is None or status.returncode != 0:
+        return _git_failure("status", status)
+    head = _git_run(path, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if head is None or head.returncode not in (0, 1):
+        # With --quiet, exit 1 means only "HEAD is detached".
+        return _git_failure("symbolic-ref", head)
+    branch = head.stdout.strip() if head.returncode == 0 else None
+    # Fails with no upstream (or a detached HEAD), which is not an error here.
+    upstream_run = _git_run(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    upstream = upstream_run.stdout.strip() if upstream_run and upstream_run.returncode == 0 else None
+    ahead = behind = 0
+    if upstream:
+        counts = _git_run(path, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+        if counts is None or counts.returncode != 0:
+            return _git_failure("rev-list", counts)
+        ahead, behind = (int(value) for value in counts.stdout.split())
+    return GitCheckoutState(
+        branch=branch,
+        dirty_paths=len(status.stdout.splitlines()),
+        upstream=upstream,
+        ahead=ahead,
+        behind=behind,
+    )
 
 
 def _is_git_repo_root(path: Path) -> bool:
